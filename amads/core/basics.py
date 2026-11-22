@@ -1767,8 +1767,8 @@ class EventGroup(Event):
         increment : float
             The time increment (in quarters or seconds).
         content_only: bool
-            If true, preserves this container's time and shifts only
-            the content.
+            If true, preserves this container's time (Score, Part, Staff,
+            but not Chord or Measure) and shifts only the content.
 
         Returns
         -------
@@ -1778,9 +1778,8 @@ class EventGroup(Event):
         Raises
         ------
         ValueError
-            If the EventGroup has an unknown (None) onset and
-            content_only is false, or if any resulting onset would be
-            negative.
+            If this EventGroup's onset would be updated but is None, or
+            if any resulting onset would be negative.
         """
         # note that Chord and Measures are special cases
         if not content_only or isinstance(self, (Chord, Measure)):
@@ -1791,7 +1790,7 @@ class EventGroup(Event):
             if new_onset < 0:
                 raise ValueError(
                     "time_shift would make onset negative: "
-                    f"{self._onset} + {increment} = {new_onset}"
+                    f"{self._onsets} + {increment} = {new_onset}"
                 )
             self._onset = new_onset
         for elem in self.content:
