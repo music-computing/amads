@@ -224,6 +224,65 @@ class Event:
         return (self.info is not None) and (property in self.info)
         
 
+    def _check_time_shift(self, increment: float,
+                          _content_only: bool = False,
+                          convert_onset_to_quarters: bool = False) -> None:
+        """Validate that time_shift would succeed; do not modify self.
+
+        Parameters
+        ----------
+        increment : float
+            The time increment in the same units as the onset used for
+            the comparison (quarters when ``convert_onset_to_quarters``).
+        _content_only : bool, default False
+            Ignored for Event. Present for positional compatibility with
+            EventGroup._check_time_shift.
+        convert_onset_to_quarters : bool, default False
+            If true, convert this event's onset from seconds to quarters
+            via the containing Score's ``time_map`` before comparing.
+            Used by ``Score.time_shift`` when units are still seconds
+            (beat-shift check before converting the score).
+
+        Raises
+        ------
+        ValueError
+            If the onset is None, or if the resulting onset would be
+            negative.
+        """
+        if self._onset is None:
+            raise ValueError(
+                "Cannot shift time of Event with None onset")
+        onset = self._onset
+        if convert_onset_to_quarters:
+            score = self.score
+            if score is None:
+                raise ValueError(
+                    "convert_onset_to_quarters requires a containing Score")
+            onset = score.time_map.time_to_quarter(onset)
+        new_onset = onset + increment
+        if new_onset < 0:
+            raise ValueError(
+                "time_shift would make onset negative: "
+                f"{onset} + {increment} = {new_onset}"
+            )
+
+
+    def _apply_time_shift(self, increment: float,
+                          _content_only: bool = False) -> None:
+        """Write the onset shift; caller must have checked already.
+
+        Parameters
+        ----------
+        increment : float
+            The time increment (in the same units as onset).
+        _content_only : bool, default False
+            Ignored for Event. Present for positional compatibility with
+            EventGroup._apply_time_shift.
+        """
+        # _check_time_shift guarantees _onset is not None
+        self._onset = self._onset + increment  # type: ignore[operator]
+
+
     def time_shift(self, increment: float, content_only=False) -> "Event":
         """
         Change the onset by an increment.
@@ -244,18 +303,10 @@ class Event:
         ------
         ValueError
             If the onset is None, or if the resulting onset would be
-            negative.
+            negative. On failure, the Event is left unchanged.
         """
-        if self._onset is None:
-            raise ValueError(
-                "Cannot shift time of Event with None onset")
-        new_onset = self._onset + increment
-        if new_onset < 0:
-            raise ValueError(
-                "time_shift would make onset negative: "
-                f"{self._onset} + {increment} = {new_onset}"
-            )
-        self._onset = new_onset
+        self._check_time_shift(increment, content_only)
+        self._apply_time_shift(increment, content_only)
         return self
 
 
@@ -1573,7 +1624,7 @@ class EventGroup(Event):
     
 
     @onset.setter
-    def onset(self, onset: float) -> None:
+    def onset(self, onset: Optional[float]) -> None:
         """Set the onset time.
 
         When an unspecified onset time is set, the content is assumed to
@@ -1587,7 +1638,7 @@ class EventGroup(Event):
         if onset is None:
             raise ValueError("onset must be a number. " +
                              "Only constructor can set onset to None.")
-        if self._onset == None and onset != 0: # shift content
+        if self._onset is None and onset != 0:  # shift content
             for elem in self.content:
                 elem.time_shift(onset)
         self._onset = onset
@@ -1751,6 +1802,79 @@ class EventGroup(Event):
         return True
 
 
+    def _check_time_shift(self, increment: float,
+                          content_only: bool = False,
+                          convert_onset_to_quarters: bool = False) -> None:
+        """Validate that time_shift would be safe; do not modify self.
+
+        Parameters
+        ----------
+        increment : float
+            The time increment in the same units as the onset used for
+            the comparison (quarters when ``convert_onset_to_quarters``).
+        content_only : bool, default False
+            If true, skip checking this container's onset unless it is
+            a Chord or Measure; still check all content.
+        convert_onset_to_quarters : bool, default False
+            If true, convert each checked onset from seconds to quarters
+            via the containing Score's ``time_map`` before comparing.
+            Passed unchanged to content. Used by ``Score.time_shift``
+            when units are still seconds.
+
+        Raises
+        ------
+        ValueError
+            If this EventGroup's onset would be updated but is None, or
+            if any resulting onset would be negative.
+        """
+        # note that Chord and Measures are special cases
+        if not content_only or isinstance(self, (Chord, Measure)):
+            if self._onset is None:
+                raise ValueError(
+                        "Cannot shift time of EventGroup with unknown onset")
+            onset = self._onset
+            if convert_onset_to_quarters:
+                score = self.score
+                if score is None:
+                    raise ValueError(
+                        "convert_onset_to_quarters requires a containing Score")
+                onset = score.time_map.time_to_quarter(onset)
+            new_onset = onset + increment
+            if new_onset < 0:
+                raise ValueError(
+                    "time_shift would make onset negative: "
+                    f"{onset} + {increment} = {new_onset}"
+                )
+        for elem in self.content:
+            elem._check_time_shift(
+                increment, content_only,
+                convert_onset_to_quarters=convert_onset_to_quarters)
+
+
+
+    def _apply_time_shift(self, increment: float,
+                          content_only: bool = False) -> None:
+        """Write the onset shift; caller must have checked already.
+
+        Walks this group and its content with the same content_only /
+        Chord / Measure rules as time_shift. Does not re-validate.
+
+        Parameters
+        ----------
+        increment : float
+            The time increment (in the same units as onsets).
+        content_only : bool, optional
+            If true, skip updating this container's onset unless it is
+            a Chord or Measure; still update all content.
+        """
+        # note that Chord and Measures are special cases
+        if not content_only or isinstance(self, (Chord, Measure)):
+            # _check_time_shift guarantees _onset is not None here
+            self._onset = self._onset + increment  # type: ignore[operator]
+        for elem in self.content:
+            elem._apply_time_shift(increment, content_only)
+
+
     def time_shift(self, increment: float,
                    content_only: bool = False) -> "EventGroup":
         """
@@ -1779,22 +1903,11 @@ class EventGroup(Event):
         ------
         ValueError
             If this EventGroup's onset would be updated but is None, or
-            if any resulting onset would be negative.
+            if any resulting onset would be negative. On failure, this
+            group and its content are left unchanged.
         """
-        # note that Chord and Measures are special cases
-        if not content_only or isinstance(self, (Chord, Measure)):
-            if self._onset is None:
-                raise ValueError(
-                        "Cannot shift time of EventGroup with unknown onset")
-            new_onset = self._onset + increment
-            if new_onset < 0:
-                raise ValueError(
-                    "time_shift would make onset negative: "
-                    f"{self._onsets} + {increment} = {new_onset}"
-                )
-            self._onset = new_onset
-        for elem in self.content:
-            elem.time_shift(increment, content_only)
+        self._check_time_shift(increment, content_only)
+        self._apply_time_shift(increment, content_only)
         return self
 
 
@@ -3985,8 +4098,11 @@ class Score(Concurrence):
           only (example: latency correction). Requires a flat score.
         - ``content_only=False``, ``shift_framework=False``: invalid.
 
-        If units_are_seconds, convert the increment to quarters and work
-        in quarters (then convert back), as before.
+        When ``shift_framework`` is true, the shift is in score time
+        (quarters) so content stays aligned with ``time_map`` / time
+        signatures under tempo changes. When ``shift_framework`` is false
+        and the score is in seconds, every onset moves by the same number
+        of seconds and the framework is left in place.
 
         Parameters
         ----------
@@ -4016,7 +4132,7 @@ class Score(Concurrence):
         """
         if not content_only and not shift_framework:
             raise ValueError(
-                "time_shift: content_only=False with shift_framework=False "
+                "time_shift: content_only=False with shift_framework=False"
                 "is not allowed"
             )
         if content_only and not self.is_flat():
@@ -4025,16 +4141,31 @@ class Score(Concurrence):
             )
 
         original_units_are_seconds = self.units_are_seconds
+
+        # Latency (framework fixed): stay in seconds.
+        if not shift_framework and original_units_are_seconds:
+            self._check_time_shift(increment, content_only)
+            super()._apply_time_shift(increment, content_only)
+            return self
+
+        # Beat shift: convert to quarters if needed, shift, convert back.
+        q_increment = increment
         if original_units_are_seconds:
             if increment >= 0:
-                increment = self.time_map.time_to_quarter(increment)
+                q_increment = self.time_map.time_to_quarter(increment)
             else:
-                increment = -self.time_map.time_to_quarter(-increment)
+                q_increment = -self.time_map.time_to_quarter(-increment)
+
+        self._check_time_shift(
+            q_increment, content_only,
+            convert_onset_to_quarters=original_units_are_seconds)
+
+        if original_units_are_seconds:
             self.convert_to_quarters()
         if shift_framework:
-            self._timesignatures_shift(increment)
-            self.time_map._time_shift(increment)
-        super().time_shift(increment, content_only)
+            self._timesignatures_shift(q_increment)
+            self.time_map._time_shift(q_increment)
+        super()._apply_time_shift(q_increment, content_only)
         if original_units_are_seconds:
             self.convert_to_seconds()
         return self

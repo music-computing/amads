@@ -17,6 +17,7 @@ from amads.core.basics import (
     Staff,
     TimeSignature,
 )
+from amads.core.timemap import TimeMap
 
 VERBOSE = False  # set to True for more debug output
 
@@ -1021,6 +1022,66 @@ def test_time_shift_rejects_unknown_onset_on_group():
     assert note.onset == 0.0
 
 
+def test_time_shift_rejects_without_partial_child_update():
+    """If a later child would go negative, earlier children stay put."""
+    n1 = Note(onset=1.0, duration=1.0, pitch="C4")
+    n2 = Note(onset=2.0, duration=1.0, pitch="D4")
+    part = Part(n1, n2, onset=0.0)
+    # After construction, make the later child the one that would go
+    # negative (Part requires onset order at init).
+    n2._onset = 0.0
+    with pytest.raises(ValueError, match="negative"):
+        part.time_shift(-0.5, content_only=True)
+    assert part.onset == 0.0
+    assert n1.onset == 1.0
+    assert n2.onset == 0.0
+
+
+def test_time_shift_rejects_without_partial_none_onset_child():
+    """If a later child has None onset, earlier children stay put."""
+    n1 = Note(onset=1.0, duration=1.0, pitch="C4")
+    n2 = Note(onset=2.0, duration=1.0, pitch="D4")
+    part = Part(n1, n2, onset=0.0)
+    n2._onset = None  # force the edge case after construction
+    with pytest.raises(ValueError, match="None onset"):
+        part.time_shift(0.5, content_only=True)
+    assert n1.onset == 1.0
+    assert n2._onset is None
+
+
+def test_time_shift_rejects_without_framework_mutation():
+    """Failed Score.time_shift does not change time_map and time_signatures."""
+    # n1@0, n2@2, time_map/time_signature change at 2.0
+    score, n1, n2 = _flat_score_with_framework()
+    tm_quarter = score.time_map.changes[1].quarter
+    ts_quarter = score.time_signatures[1].quarters
+    with pytest.raises(ValueError, match="negative"):
+        score.time_shift(-0.5)
+    assert score.onset == 0.0
+    assert n1.onset == 0.0
+    assert n2.onset == 2.0
+    assert score.time_map.changes[1].quarter == tm_quarter
+    assert score.time_signatures[1].quarters == ts_quarter
+
+
+def test_time_shift_rejects_without_units_conversion():
+    """Failed Score.time_shift on a seconds score leaves units_are_seconds."""
+    score, n1, n2 = _flat_score_with_framework()
+    score.convert_to_seconds()
+    assert score.units_are_seconds is True
+    n1_onset = n1.onset
+    n2_onset = n2.onset
+    tm_time = score.time_map.changes[1].time
+    ts_quarter = score.time_signatures[1].quarters
+    with pytest.raises(ValueError, match="negative"):
+        score.time_shift(-0.5)
+    assert score.units_are_seconds is True
+    assert n1.onset == n1_onset
+    assert n2.onset == n2_onset
+    assert score.time_map.changes[1].time == tm_time
+    assert score.time_signatures[1].quarters == ts_quarter
+
+
 # ---------------------------------------------------------------------------
 # time_shift — Score modes (content_only × shift_framework)
 # ---------------------------------------------------------------------------
@@ -1065,7 +1126,9 @@ def test_time_shift_content_and_framework():
 
 def test_time_shift_content_only_latency():
     """content_only without framework: notes move; time_map and time_signatures stay."""
-    score, n1, n2 = _flat_score_with_framework()
+    score, n1, n2 = (
+        _flat_score_with_framework()
+    )  # n1@0, n2@2, tempo/time signature change at 2.0
     part = score.content[0]
     score.time_shift(1.0, content_only=True, shift_framework=False)
     assert score.onset == 0.0
@@ -1074,6 +1137,28 @@ def test_time_shift_content_only_latency():
     assert n2.onset == 3.0
     assert score.time_map.changes[1].quarter == 2.0
     assert score.time_signatures[1].quarters == 2.0
+
+
+def test_time_shift_latency_seconds_uniform_under_tempo_change():
+    """Seconds latency shift is in seconds, not a constant quarter offset.
+
+    120 qpm until quarter 4, then 60 qpm: a note at quarter 5 is at 3s.
+    +1s with framework fixed must land at 4s (not 5s from beat-shift).
+    """
+    n = Note(onset=5.0, duration=1.0, pitch="C4")
+    score = Score(Part(n))
+    score.time_map = TimeMap(qpm=120)
+    score.time_map.append_change(4.0, 60.0)
+    score.convert_to_seconds()
+    assert n.onset == pytest.approx(3.0)
+    dur_before = n.duration
+
+    score.time_shift(1.0, content_only=True, shift_framework=False)
+
+    assert n.onset == pytest.approx(4.0)
+    assert n.duration == pytest.approx(dur_before)
+    assert score.units_are_seconds is True
+    assert score.time_map.changes[1].quarter == 4.0
 
 
 def test_time_shift_framework_collapses_at_cut():
