@@ -1213,6 +1213,38 @@ def test_time_shift_content_only_requires_flat():
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# slice shift=True regression — PR #183 / time_shift branch
+# ---------------------------------------------------------------------------
+
+
+def test_slice_shift_mid_onset_note():
+    """slice(shift=True) must succeed when the earliest note is not at onset 0.
+
+    Before the fix, Part onset 0.0 + (-min_time) raised ValueError because
+    commit 3eedb7e bans negative onsets and Part was left at 0 while the
+    slice result's Score onset was set to start_time.
+
+    With a TimeMap that has an append_change so the framework shift path is
+    exercised, the call must succeed and produce:
+    - score.onset == 0
+    - part.onset == 0
+    - the earliest note onset == 0
+    """
+    n = Note(onset=1.0, duration=1.0, pitch="C4")
+    score = Score(Part(n))
+    score.time_map = TimeMap(qpm=120)
+    score.time_map.append_change(2.0, 60.0)
+
+    result = score.slice(1.0, 3.0, shift=True)
+
+    part = result.content[0]
+    notes = [e for e in part.content if isinstance(e, Note)]
+    assert result.onset == pytest.approx(0.0)
+    assert part.onset == pytest.approx(0.0)
+    assert notes[0].onset == pytest.approx(0.0)
+
+
 def test_parts_are_monophonic():
     """Test parts_are_monophonic method."""
     # make a score with two monophonic parts
