@@ -4,22 +4,34 @@ import numpy as np
 
 __author__ = "Anirudh Subramanian"
 
-def tempo_curve(score: Score) -> list[float]:    
+def tempo_curve(score: Score) -> list[float | None]:    
     """
-    Calculates the tempo curve based on onset times for each Note
+    Calculates the tempo curve for a score based on the onsets of its
+    notes.
 
-    Say something about ntoes with concurrent onsets
+    The tempo curve represents the tempo throughout a Score, with a
+    tempo value calculated for each interonset interval (IOI). These
+    values are combined to form a continuous representation of
+    how the tempo changes throughout the Score.
 
-    [finish this documentation]
-    
+    Pairs of notes with simultaneous onsets (IOI = 0) are assigned the
+    tempo of the preceding nonzero interonset interval, as no
+    tempo can be calculated from concurrent onsets.
+
+    The first element of the tempo curve will always be None,
+    consistent with the MIDI Toolbox implementation, as a singular
+    onset has no inherent tempo. It follows that notes that have
+    simultaneous onsets with the first note will also be assigned
+    a tempo of None.
+        
     Parameters
     ----------
     score : Score
         The score to compute the tempo curve of
     
-    Return 
-    ------
-    list[float]
+    Returns
+    -------
+    list[float | None]
         Tempo curve of the score, containing the tempo of each note
     """
 

@@ -2,16 +2,13 @@
 
 __author__ = "Anirudh Subramanian"
 
-from amads.core.basics import Note # remove later
-
-from amads.io.pm_midi_import import pretty_midi_import
+from amads.core.basics import Note
 from amads.music import example
-
 from amads.io.readscore import read_score
-from tests.matlab_crosstesting_utils import load_json_results
-
 from amads.time.tempocurve import tempo_curve
 
+
+# result obtained from MIDI toolbox
 EXPECTED_TEMPO = [
     None,
     100,
@@ -31,6 +28,8 @@ EXPECTED_TEMPO = [
     110
 ]
 
+
+# result obtained from MIDI toolbox
 EXPECTED_TEMPOCHANGE = [
     None,
     120,
@@ -43,21 +42,23 @@ EXPECTED_TEMPOCHANGE = [
     60
 ]
 
+
 def test_tempocurve_tempo():
-    """Tests tempocurve on the sarabande track"""
+    """Tests tempocurve on tempo.mid"""
 
     score = read_score(example.fullpath("midi/tempo.mid"), "midi")
 
-    # there is an issue in the the thousanths place for the onsets of tempo.mid,
-    # so we round them to get the intended value
+    # there is an issue in reading the thousanths place for the onsets of
+    # tempo.mid, so we round here to get the intended value as in the MIDI
     for x in score.find_all(Note):
         x.onset = round(x.onset)
 
     tc = tempo_curve(score)
-    assert tc == EXPECTED_TEMPO # number precision is bad
+    assert tc == EXPECTED_TEMPO
+
 
 def test_tempocurve_tempochange():
-    """Tests tempocurve on the sarabande track"""
+    """Tests tempocurve on the tempochange.mid"""
 
     score = read_score(example.fullpath("midi/tempochange.mid"), "midi")
 
