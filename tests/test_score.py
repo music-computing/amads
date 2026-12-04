@@ -15,7 +15,9 @@ from amads.core.basics import (
     Rest,
     Score,
     Staff,
+    TimeSignature,
 )
+from amads.core.timemap import TimeMap
 
 VERBOSE = False  # set to True for more debug output
 
@@ -972,67 +974,327 @@ def test_remove_measures():
     )  # E5
 
 
-def test_shift_content():
-    """Test to see if chord content is shifted when chords are in
-    sequence, and also test shifting content in a score."""
+# ---------------------------------------------------------------------------
+# time_shift — Event / EventGroup rejection cases
+# ---------------------------------------------------------------------------
+
+
+def test_time_shift_rejects_negative_onset_on_event():
+    """Event.time_shift raises ValueError if result < 0; onset stays unchanged."""
+    note = Note(onset=1.0, duration=1.0, pitch="C4")
+    with pytest.raises(ValueError):
+        note.time_shift(-1.5)
+    assert note.onset == 1.0
+    note.time_shift(-1.0)
+    assert note.onset == 0.0
+
+
+def test_time_shift_rejects_none_onset_on_event():
+    """Event.time_shift raises ValueError when onset is None."""
+    note = Note(pitch="C4")
+    with pytest.raises(ValueError, match="None onset"):
+        note.time_shift(1.0)
+    assert note._onset is None
+
+
+def test_time_shift_rejects_negative_onset_on_group():
+    """EventGroup.time_shift raises ValueError if a container onset would go negative."""
+    n1 = Note(onset=0.0, duration=1.0, pitch="C4")
+    n2 = Note(onset=2.0, duration=1.0, pitch="D4")
+    part = Part(n1, n2)
+    score = Score(part)
+    with pytest.raises(ValueError):
+        score.time_shift(-0.5)
+    # tree is unchanged
+    assert score.onset == 0.0
+    assert part.onset == 0.0
+    assert n1.onset == 0.0
+    assert n2.onset == 2.0
+
+
+def test_time_shift_rejects_unknown_onset_on_group():
+    """EventGroup.time_shift raises ValueError when the container onset is None."""
+    note = Note(onset=0.0, duration=1.0, pitch="C4")
+    part = Part(note, onset=None)  # edge case
+    with pytest.raises(ValueError, match="unknown onset"):
+        part.time_shift(1.0)
+    assert part._onset is None
+    assert note.onset == 0.0
+
+
+def test_time_shift_rejects_without_partial_child_update():
+    """If a later child would go negative, earlier children stay put."""
+    n1 = Note(onset=1.0, duration=1.0, pitch="C4")
+    n2 = Note(onset=2.0, duration=1.0, pitch="D4")
+    part = Part(n1, n2, onset=0.0)
+    # After construction, make the later child the one that would go
+    # negative (Part requires onset order at init).
+    n2._onset = 0.0
+    with pytest.raises(ValueError, match="negative"):
+        part.time_shift(-0.5, content_only=True)
+    assert part.onset == 0.0
+    assert n1.onset == 1.0
+    assert n2.onset == 0.0
+
+
+def test_time_shift_rejects_without_partial_none_onset_child():
+    """If a later child has None onset, earlier children stay put."""
+    n1 = Note(onset=1.0, duration=1.0, pitch="C4")
+    n2 = Note(onset=2.0, duration=1.0, pitch="D4")
+    part = Part(n1, n2, onset=0.0)
+    n2._onset = None  # force the edge case after construction
+    with pytest.raises(ValueError, match="None onset"):
+        part.time_shift(0.5, content_only=True)
+    assert n1.onset == 1.0
+    assert n2._onset is None
+
+
+def test_time_shift_rejects_without_framework_mutation():
+    """Failed Score.time_shift does not change time_map and time_signatures."""
+    # n1@0, n2@2, time_map/time_signature change at 2.0
+    score, n1, n2 = _flat_score_with_framework()
+    tm_quarter = score.time_map.changes[1].quarter
+    ts_quarter = score.time_signatures[1].quarters
+    with pytest.raises(ValueError, match="negative"):
+        score.time_shift(-0.5)
+    assert score.onset == 0.0
+    assert n1.onset == 0.0
+    assert n2.onset == 2.0
+    assert score.time_map.changes[1].quarter == tm_quarter
+    assert score.time_signatures[1].quarters == ts_quarter
+
+
+def test_time_shift_rejects_without_units_conversion():
+    """Failed Score.time_shift on a seconds score leaves units_are_seconds."""
+    score, n1, n2 = _flat_score_with_framework()
+    score.convert_to_seconds()
+    assert score.units_are_seconds is True
+    n1_onset = n1.onset
+    n2_onset = n2.onset
+    tm_time = score.time_map.changes[1].time
+    ts_quarter = score.time_signatures[1].quarters
+    with pytest.raises(ValueError, match="negative"):
+        score.time_shift(-0.5)
+    assert score.units_are_seconds is True
+    assert n1.onset == n1_onset
+    assert n2.onset == n2_onset
+    assert score.time_map.changes[1].time == tm_time
+    assert score.time_signatures[1].quarters == ts_quarter
+
+
+# ---------------------------------------------------------------------------
+# time_shift — Score modes (content_only × shift_framework)
+# ---------------------------------------------------------------------------
+
+
+def _flat_score_with_framework():
+    """Helper for the Score mode tests below.
+    Flat Score with a time_map / time_signatures change after beat 0."""
+    n1 = Note(onset=0.0, duration=1.0, pitch="C4")
+    n2 = Note(onset=2.0, duration=1.0, pitch="D4")
+    score = Score(Part(n1, n2))
+    score.time_map.append_change(2.0, 120.0)
+    score.append_time_signature(TimeSignature(quarters=2.0, upper=3.0, lower=4))
+    return score, n1, n2
+
+
+def test_time_shift_full_default():
+    """Default: shift containers, notes, time_map, and time_signatures."""
+    score, n1, n2 = _flat_score_with_framework()
+    part = score.content[0]
+    score.time_shift(1.0)
+    assert score.onset == 1.0
+    assert part.onset == 1.0
+    assert n1.onset == 1.0
+    assert n2.onset == 3.0
+    assert score.time_map.changes[1].quarter == 3.0
+    assert score.time_signatures[1].quarters == 3.0
+
+
+def test_time_shift_content_and_framework():
+    """content_only + shift_framework: notes, time_map, time_signatures move; Part stays."""
+    score, n1, n2 = _flat_score_with_framework()
+    part = score.content[0]
+    score.time_shift(1.0, content_only=True, shift_framework=True)
+    assert score.onset == 0.0
+    assert part.onset == 0.0
+    assert n1.onset == 1.0
+    assert n2.onset == 3.0
+    assert score.time_map.changes[1].quarter == 3.0
+    assert score.time_signatures[1].quarters == 3.0
+
+
+def test_time_shift_content_only_latency():
+    """content_only without framework: notes move; time_map and time_signatures stay."""
+    score, n1, n2 = (
+        _flat_score_with_framework()
+    )  # n1@0, n2@2, tempo/time signature change at 2.0
+    part = score.content[0]
+    score.time_shift(1.0, content_only=True, shift_framework=False)
+    assert score.onset == 0.0
+    assert part.onset == 0.0
+    assert n1.onset == 1.0
+    assert n2.onset == 3.0
+    assert score.time_map.changes[1].quarter == 2.0
+    assert score.time_signatures[1].quarters == 2.0
+
+
+def test_time_shift_latency_seconds_uniform_under_tempo_change():
+    """Seconds latency shift is in seconds, not a constant quarter offset.
+
+    120 qpm until quarter 4, then 60 qpm: a note at quarter 5 is at 3s.
+    +1s with framework fixed must land at 4s (not 5s from beat-shift).
+    """
+    n = Note(onset=5.0, duration=1.0, pitch="C4")
+    score = Score(Part(n))
+    score.time_map = TimeMap(qpm=120)
+    score.time_map.append_change(4.0, 60.0)
+    score.convert_to_seconds()
+    assert n.onset == pytest.approx(3.0)
+    dur_before = n.duration
+
+    score.time_shift(1.0, content_only=True, shift_framework=False)
+
+    assert n.onset == pytest.approx(4.0)
+    assert n.duration == pytest.approx(dur_before)
+    assert score.units_are_seconds is True
+    assert score.time_map.changes[1].quarter == 4.0
+
+
+def test_time_shift_framework_collapses_at_cut():
+    """Backward shift"""
+    n = Note(onset=2.0, duration=1.0, pitch="C4")
+    score = Score(Part(n))
+    score.time_map.append_change(2.0, 120.0)
+    score.append_time_signature(TimeSignature(quarters=2.0, upper=3.0, lower=4))
+    part = score.content[0]
+
+    score.time_shift(-2.0, content_only=True, shift_framework=True)
+
+    assert part.onset == 0.0  # Part placement unchanged
+    assert n.onset == 0.0  # note moved from 2 to 0
+    assert len(score.time_map.changes) == 1
+    assert score.time_map.changes[0].quarter == 0.0
+    assert score.time_map.quarter_to_tempo(0.0) == 120.0
+    assert len(score.time_signatures) == 1
+    assert score.time_signatures[0].quarters == 0.0
+    assert score.time_signatures[0].upper == 3.0
+
+
+# ---------------------------------------------------------------------------
+# time_shift — Score flag / flatness guards
+# ---------------------------------------------------------------------------
+
+
+def test_time_shift_rejects_invalid_flag_combo():
+    """content_only=False with shift_framework=False raises ValueError."""
+    score = Score(Part(Note(onset=0.0, duration=1.0, pitch="C4")))
+    with pytest.raises(ValueError, match="not allowed"):
+        score.time_shift(1.0, content_only=False, shift_framework=False)
+
+
+def test_time_shift_content_only_requires_flat():
+    """content_only=True on a non-flat Score raises ValueError."""
     score = Score(
         Part(
             Staff(
                 Measure(
-                    Chord(Note(pitch="C4"), Note(pitch="E4")),
-                    Chord(Note(pitch="D4"), Note(pitch="F4")),
+                    Note(onset=0.0, duration=1.0, pitch="C4"),
                 )
             )
         )
     )
-    if VERBOSE:
-        print("Original score:")
-        score.show(4)
-    # check times in chords
-    part = score.content[0]  # type: ignore
-    staff = part.content[0]  # type: ignore
-    measure = staff.content[0]  # type: ignore
-    chord1 = measure.content[0]  # type: ignore
-    chord2 = measure.content[1]  # type: ignore
-    assert chord1.onset == 0.0
-    assert chord2.onset == 1.0
-    note1 = chord1.content[0]  # type: ignore
-    note2 = chord1.content[1]  # type: ignore
-    note3 = chord2.content[0]  # type: ignore
-    note4 = chord2.content[1]  # type: ignore
-    assert note1.onset == 0.0
-    assert note2.onset == 0.0
-    assert note3.onset == 1.0
-    assert note4.onset == 1.0
+    with pytest.raises(ValueError, match="flat"):
+        score.time_shift(1.0, content_only=True)
 
-    # Shift content by 2 quarters
-    score.time_shift(2.0, content_only=True)
 
-    if VERBOSE:
-        print("Modified score after shifting content by 2 quarters:")
-        score.show(4)
+# ---------------------------------------------------------------------------
+# end of time_shift tests
+# ---------------------------------------------------------------------------
 
-    # Check that all notes have been shifted correctly
-    assert score.onset == 0.0
-    part = score.content[0]  # type: ignore
-    assert part.onset == 0.0
-    staff = part.content[0]  # type: ignore
-    assert staff.onset == 0.0
-    measure = staff.content[0]  # type: ignore
-    assert measure.onset == 2.0
-    chord1 = measure.content[0]  # type: ignore
-    chord2 = measure.content[1]  # type: ignore
-    assert chord1.onset == 2.0
-    assert chord2.onset == 3.0
-    note1 = chord1.content[0]  # type: ignore
-    note2 = chord1.content[1]  # type: ignore
-    note3 = chord2.content[0]  # type: ignore
-    note4 = chord2.content[1]  # type: ignore
-    assert note1.onset == 2.0
-    assert note2.onset == 2.0
-    assert note3.onset == 3.0
-    assert note4.onset == 3.0
-    assert note4.measure is measure
+
+# ---------------------------------------------------------------------------
+# slice shift=True regression — PR #183 / time_shift branch
+# ---------------------------------------------------------------------------
+
+
+def test_slice_shift_mid_onset_note():
+    """slice(shift=True) must succeed when the earliest note is not at onset 0.
+
+    Before the fix, Part onset 0.0 + (-min_time) raised ValueError because
+    commit 3eedb7e bans negative onsets and Part was left at 0 while the
+    slice result's Score onset was set to start_time.
+
+    With a TimeMap that has an append_change so the framework shift path is
+    exercised, the call must succeed and produce:
+    - score.onset == 0
+    - part.onset == 0
+    - the earliest note onset == 0
+    """
+    n = Note(onset=1.0, duration=1.0, pitch="C4")
+    score = Score(Part(n))
+    score.time_map = TimeMap(qpm=120)
+    score.time_map.append_change(2.0, 60.0)
+
+    result = score.slice(1.0, 3.0, shift=True)
+
+    part = result.content[0]
+    notes = [e for e in part.content if isinstance(e, Note)]
+    assert result.onset == pytest.approx(0.0)
+    assert part.onset == pytest.approx(0.0)
+    assert notes[0].onset == pytest.approx(0.0)
+
+
+def test_slice_part_returns_score_with_only_that_part_flat():
+    """slice() on a Part returns a Score containing only that Part's content.
+
+    Other Parts in the source Score must not be included, and the result
+    must be a Score (not the Part copy).
+    """
+    p1 = Part(
+        Note(pitch=60, onset=0, duration=1),
+        Note(pitch=62, onset=1, duration=1),
+        Note(pitch=64, onset=2, duration=1),
+    )
+    p2 = Part(
+        Note(pitch=67, onset=0, duration=1), Note(pitch=69, onset=1, duration=1)
+    )
+    Score(p1, p2)  # p1 must be inside a Score for slice()
+    result = p1.slice(0, 2, units="quarters")
+
+    assert isinstance(result, Score)
+    assert len(result.content) == 1
+    notes = [n.pitch.midi_num for n in result.find_all(Note)]
+    assert notes == [60, 62]
+
+
+def test_slice_part_measures_returns_score_with_only_that_part():
+    """Measure-unit slice from a Part uses the top-level Score's measures.
+
+    Before the fix, Part.slice(..., units="measures") failed because the
+    result was a Part copy and measure_times was looked up from the Part.
+    """
+    p1 = Part(
+        Staff(
+            Measure(Note(pitch=60, duration=1)),
+            Measure(Note(pitch=62, duration=1)),
+            Measure(Note(pitch=64, duration=1)),
+        )
+    )
+    p2 = Part(
+        Staff(
+            Measure(Note(pitch=70, duration=1)),
+            Measure(Note(pitch=71, duration=1)),
+            Measure(Note(pitch=72, duration=1)),
+        )
+    )
+    Score(p1, p2)  # p1 must be inside a Score for slice()
+    result = p1.slice(1, 2, units="measures")
+
+    assert isinstance(result, Score)
+    assert len(result.content) == 1
+    notes = [n.pitch.midi_num for n in result.find_all(Note)]
+    assert notes == [62]
 
 
 def test_parts_are_monophonic():
