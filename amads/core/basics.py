@@ -2743,7 +2743,10 @@ class EventGroup(Event):
         Create a new Score containing the content between start and end.
 
         Typically, this method is called on a Score to create a new Score,
-        but it works on any Sequence as long as the sequence is part of a Score.
+        but it works on any EventGroup (such as a Part, Staff, or Measure)
+        as long as it is part of a Score. In that case, the result is still
+        a Score, containing only the path from the top-level Score down to
+        this EventGroup and the sliced content.
 
         If self has Measures, units must be "measures" or "bars", the start and
         end parameters are interpreted as 0-based measure numbers, and the
@@ -2865,9 +2868,9 @@ class EventGroup(Event):
         # Find start time and end time for slice. It may not be (start, end)
         # if units is measures or bars.
         if units in ("measures", "bars"):
-            (start_time, end_time) = self.measure_times(int(start))
+            (start_time, end_time) = score.measure_times(int(start))
             if end != start:
-                (_, end_time) = self.measure_times(int(end) - 1)
+                (_, end_time) = score.measure_times(int(end) - 1)
         else:
             start_time = start
             end_time = end
@@ -2889,11 +2892,17 @@ class EventGroup(Event):
         else:   
             min_time, max_time = result._add_slice_children(self, start_time,
                                       end_time, mode, truncate, min_duration)
-        result = cast(Score, result)
-        result._trim_map_and_signatures(min_time, max_time)
+        # If self is not a Score, result is the copy of self, which is
+        # inside a copy of the top-level Score. The Score-level operations
+        # (time map and time shift) must be applied to that Score copy.
+        top: EventGroup = result
+        while not isinstance(top, Score):
+            top = cast(EventGroup, top.parent)
+        top = cast(Score, top)
+        top._trim_map_and_signatures(min_time, max_time)
         if shift and min_time != float("inf") and min_time > 0:
-            result.time_shift(-min_time)
-        return result
+            top.time_shift(-min_time)
+        return top
 
 
 

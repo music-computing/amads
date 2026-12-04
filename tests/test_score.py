@@ -1245,6 +1245,58 @@ def test_slice_shift_mid_onset_note():
     assert notes[0].onset == pytest.approx(0.0)
 
 
+def test_slice_part_returns_score_with_only_that_part_flat():
+    """slice() on a Part returns a Score containing only that Part's content.
+
+    Other Parts in the source Score must not be included, and the result
+    must be a Score (not the Part copy).
+    """
+    p1 = Part(
+        Note(pitch=60, onset=0, duration=1),
+        Note(pitch=62, onset=1, duration=1),
+        Note(pitch=64, onset=2, duration=1),
+    )
+    p2 = Part(
+        Note(pitch=67, onset=0, duration=1), Note(pitch=69, onset=1, duration=1)
+    )
+    Score(p1, p2)  # p1 must be inside a Score for slice()
+    result = p1.slice(0, 2, units="quarters")
+
+    assert isinstance(result, Score)
+    assert len(result.content) == 1
+    notes = [n.pitch.midi_num for n in result.find_all(Note)]
+    assert notes == [60, 62]
+
+
+def test_slice_part_measures_returns_score_with_only_that_part():
+    """Measure-unit slice from a Part uses the top-level Score's measures.
+
+    Before the fix, Part.slice(..., units="measures") failed because the
+    result was a Part copy and measure_times was looked up from the Part.
+    """
+    p1 = Part(
+        Staff(
+            Measure(Note(pitch=60, duration=1)),
+            Measure(Note(pitch=62, duration=1)),
+            Measure(Note(pitch=64, duration=1)),
+        )
+    )
+    p2 = Part(
+        Staff(
+            Measure(Note(pitch=70, duration=1)),
+            Measure(Note(pitch=71, duration=1)),
+            Measure(Note(pitch=72, duration=1)),
+        )
+    )
+    Score(p1, p2)  # p1 must be inside a Score for slice()
+    result = p1.slice(1, 2, units="measures")
+
+    assert isinstance(result, Score)
+    assert len(result.content) == 1
+    notes = [n.pitch.midi_num for n in result.find_all(Note)]
+    assert notes == [62]
+
+
 def test_parts_are_monophonic():
     """Test parts_are_monophonic method."""
     # make a score with two monophonic parts
