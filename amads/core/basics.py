@@ -2892,19 +2892,6 @@ class EventGroup(Event):
         result = cast(Score, result)
         result._trim_map_and_signatures(min_time, max_time)
         if shift and min_time != float("inf") and min_time > 0:
-            # Shape B: raise Score/Part/Staff container onsets that are below
-            # min_time up to min_time before the full tree shift.  emptycopy()
-            # and _copy_parents leave structural containers at onset 0, which
-            # would go negative when time_shift(-min_time) is applied.  Chord
-            # and Measure are intentionally excluded; they hold absolute note
-            # positions that the subsequent time_shift must rebase.
-            def _raise_container_onsets(node, floor):
-                if isinstance(node, (Score, Part, Staff)):
-                    if node._onset is not None and node._onset < floor:
-                        node._onset = floor
-                    for child in node.content:
-                        _raise_container_onsets(child, floor)
-            _raise_container_onsets(result, min_time)
             result.time_shift(-min_time)
         return result
 
