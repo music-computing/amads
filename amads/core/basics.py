@@ -1992,7 +1992,7 @@ class EventGroup(Event):
             raise ValueError("slice can only be called on Sequences that are "
                              "part of a Score")
         elif isinstance(self, Score):  # base case: self is a Score
-            return self # return copy of self
+            return self.emptycopy() # return copy of self
         else:  # copy parent & up; return copy of self inserted into parent copy
             parent = cast(EventGroup, self.parent)._copy_parents(start, end)
             parent.onset = start
