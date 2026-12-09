@@ -1,6 +1,19 @@
 """
 Pitch class usage profiles (PCP) from the literature.
 
+MIDI Toolbox ``refstat`` names for 12-element key profiles map to module-level
+instances below (use ``.major`` / ``.minor`` [PitchProfile][amads.pitch.key.profiles.PitchProfile] ``.data``):
+
+- ``kkmaj`` / ``kkmin`` → ``krumhansl_kessler`` (Krumhansl & Kessler, 1982)
+- ``kkmajt`` / ``kkmint`` → ``temperley`` (Temperley, 1999 revision)
+- ``kkmaj_as`` / ``kkmin_as`` → ``albrecht_shanahan`` (Albrecht & Shanahan, 2013)
+
+Other ``refstat`` statistics (Essen pitch-class counts, interval matrices,
+duration distributions, and so on) live in dedicated modules such as
+``pcdist1``, ``ivdist1``, and ``durdist1`` rather than here. Use
+[tonality][amads.pitch.key.tonality.tonality] with a [KeyProfile][amads.pitch.key.profiles.KeyProfile] directly instead of
+``refstat``.
+
 In almost all cases reported here, keys are assumed to be
 transpositionally equivalent, so the first (0th) entry is the tonic,
 and no key-specific information is given.  The exception is QuinnWhite
@@ -605,6 +618,53 @@ class KrumhanslKessler(KeyProfile):
             2.69,
             3.34,
             3.17,
+        ),
+    )
+
+
+@dataclass
+class MidiToolbox_kkprof(KeyProfile):
+    name: str = "MidiToolbox Test Profile (used in MidiToolbox under the name "
+    "'kkprofs')"
+    literature: str = "kkprofs profile values in MidiToolbox1.1"
+    about: str = (
+        "This test profile corresponds to the 'kkprofs' profile in "
+        "miditoolbox1.1. It is included separately from Krumhansl Kessler "
+        "because it is slightly inconsistent from a normalized "
+        "Krumhansl-Kessler profile, which was its original intention"
+    )
+    major: PitchProfile = PitchProfile(
+        "miditoolbox_kkprof.major",
+        (
+            0.39,
+            0.14,
+            0.21,
+            0.14,
+            0.27,
+            0.25,
+            0.15,
+            0.32,
+            0.15,
+            0.22,
+            0.14,
+            0.18,
+        ),
+    )
+    minor: PitchProfile = PitchProfile(
+        "miditoolbox_kkprof.minor",
+        (
+            0.38,
+            0.16,
+            0.21,
+            0.32,
+            0.15,
+            0.21,
+            0.15,
+            0.28,
+            0.24,
+            0.16,
+            0.2,
+            0.19,
         ),
     )
 
@@ -1574,6 +1634,7 @@ albrecht_shanahan = AlbrechtShanahan()
 bellman_budge = BellmanBudge()
 declerq_temperley = DeClerqTemperley()
 krumhansl_kessler = KrumhanslKessler()
+miditoolbox_kkprof = MidiToolbox_kkprof()
 krumhansl_schmuckler = KrumhanslSchmuckler()
 prince_schmuckler = PrinceSchumuckler()
 quinn_white = QuinnWhite()

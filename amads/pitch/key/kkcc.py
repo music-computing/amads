@@ -6,7 +6,7 @@ miditoolbox for convenience.
 
 Reference
 ---------
-https://citeseerx.ist.psu.edu/document?repid=rep1&type=pdf&doi=6e06906ca1ba0bf0ac8f2cb1a929f3be95eeadfa#page=68
+https://github.com/miditoolbox/1.1/blob/master/documentation/MIDItoolbox1.1_manual.pdf, kkcc on page 69.
 """
 
 from itertools import chain
@@ -23,14 +23,15 @@ def kkcc(
     salience_flag: bool = False,
 ) -> Tuple[float]:
     """
-    kkcc wrapper on key_cc that provides the exact behavior of miditoolbox kkcc
+    Wrapper on [key_cc][amads.pitch.key.key_cc.key_cc] that matches
+    MIDI Toolbox ``kkcc``.
 
     This module:
 
       1. Provides 3 string options for profile names
       2. maps the `profile_name` option to the relevant profile and attribute
-         name list combination for key_cc, replicating the behavior of
-         the relevant kkcc function call in miditoolbox.
+         name list combination for [key_cc][amads.pitch.key.key_cc.key_cc],
+         replicating the relevant MIDI Toolbox ``kkcc`` call.
 
     Parameters
     ----------
@@ -57,7 +58,7 @@ def kkcc(
 
     See Also
     --------
-    key_cc
+    [key_cc][amads.pitch.key.key_cc.key_cc]
     """
     if not isinstance(score, Score):
         raise ValueError("invalid score type!")
@@ -65,7 +66,7 @@ def kkcc(
     profile = None
     attribute_list = None
     if profile_name == "KRUMHANSL-KESSLER":
-        profile = profiles.krumhansl_kessler
+        profile = profiles.miditoolbox_kkprof
         attribute_list = ["major", "minor"]
     elif profile_name == "TEMPERLEY":
         profile = profiles.temperley
@@ -82,7 +83,13 @@ def kkcc(
     assert isinstance(profile, profiles.KeyProfile)
     assert len(attribute_list) == 2
 
-    corrcoef_pairs = key_cc(score, profile, attribute_list, salience_flag)
+    corrcoef_pairs = key_cc(
+        score,
+        profile,
+        attribute_list,
+        salience_flag,
+        miditoolbox_compatible=True,
+    )
     # check integrity of corrcoef correspondences and whether or not they abide
     # to the output agreed on in key_cc
     assert len(corrcoef_pairs) == len(attribute_list)

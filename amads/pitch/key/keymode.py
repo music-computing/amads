@@ -7,7 +7,7 @@ profiles for other keys are ignored.
 
 Reference
 ---------
-https://citeseerx.ist.psu.edu/document?repid=rep1&type=pdf&doi=6e06906ca1ba0bf0ac8f2cb1a929f3be95eeadfa#page=65
+https://github.com/miditoolbox/1.1/blob/master/documentation/MIDItoolbox1.1_manual.pdf, page 66.
 """
 
 from typing import List, Optional
@@ -22,9 +22,12 @@ def keymode(
     profile: prof.KeyProfile = prof.krumhansl_kessler,
     attribute_names: Optional[List[str]] = ["major", "minor"],
     salience_flag: bool = False,
+    miditoolbox_compatible: bool = False,
 ) -> List[str]:
     """
     Find the mode based on cross-correlation values.
+
+    This is an implementation of the keymode function in Matlab MIDItoolbox.
 
     Returns the list of mode(s) whose profile(s) have a maximal
     cross-correlation with the score's pitch distribution.
@@ -38,10 +41,14 @@ def keymode(
     attribute_names: Optional[List[str]]
         List of attribute names that denote the particular PitchProfiles
         within the KeyProfile and generally indicate different modes.
-        See profiles.py for more details.
+        See [profiles][amads.pitch.key.profiles] for more details.
     salience_flag: bool
-        Indicate whether we want to turn on salience weights in key_cc
+        Indicate whether we want to turn on salience weights in
+        [key_cc][amads.pitch.key.key_cc.key_cc]
         which is used to compute the cross-correlations.
+    miditoolbox_compatible: bool
+        boolean indicating whether or not we want midi-toolbox compatible
+        results.
 
     Returns
     -------
@@ -51,7 +58,7 @@ def keymode(
 
     See Also
     --------
-    key_cc
+    - [key_cc][amads.pitch.key.key_cc.key_cc]
     """
 
     # This algorithm is not very efficient: It computes 12 correlations
@@ -59,7 +66,9 @@ def keymode(
     # results, once to find the maximum, and again to form a list of
     # modes that achieve that maximum.
 
-    corrcoef_pairs = key_cc(score, profile, attribute_names, salience_flag)
+    corrcoef_pairs = key_cc(
+        score, profile, attribute_names, salience_flag, miditoolbox_compatible
+    )
 
     c_max_val_iter = (
         coefs[0] for (_, coefs) in corrcoef_pairs if coefs is not None

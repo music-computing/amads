@@ -7,14 +7,13 @@ Cross-correlations between pitch-class distributions and key profiles.
 
 Reference
 ---------
-https://citeseerx.ist.psu.edu/document?repid=rep1&type=pdf&doi=6e06906ca1ba0bf0ac8f2cb1a929f3be95eeadfa#page=68 for more details
+https://github.com/miditoolbox/1.1/blob/master/documentation/MIDItoolbox1.1_manual.pdf, kkcc on page 69.
 """
 
 __author__ = ["Tai Nakamura", "Di Wang"]
 
 import math
 from dataclasses import fields
-from typing import List, Optional, Tuple
 
 import numpy as np
 
@@ -26,14 +25,18 @@ from amads.pitch.pcdist1 import pitch_class_distribution_1
 def key_cc(
     score: Score,
     profile: prof.KeyProfile = prof.krumhansl_kessler,
-    attribute_names: Optional[List[str]] = None,
+    attribute_names: list[str] | None = None,
     salience_flag: bool = False,
-) -> List[Tuple[str, Optional[Tuple[float]]]]:
+    miditoolbox_compatible=False,
+) -> list[tuple[str, tuple[float]] | None]:
     """
     Calculate the correlation coefficients with specific pitch profiles.
 
+    This is a more general version of
+    [kkcc][amads.pitch.key.kkcc.kkcc], based on MIDI Toolbox ``kkcc``.
+
     A score's pitch-class distribution is computed and generally,
-    KeyProfiles come from existing data in profiles.py. Within each
+    KeyProfiles come from [profiles][amads.pitch.key.profiles]. Within each
     KeyProfile are one or more distributions, e.g. for "major" and
     "minor" keys, so you must specify which distributions you want
     correlations for.  Return a list of tuples, each containing the
@@ -58,7 +61,7 @@ def key_cc(
     profile: prof.KeyProfile
         The key profile to use for analysis.
 
-    attribute_names: Optional[List[str]]
+    attribute_names: list[str] | None
         List of attribute names that denote the particular PitchProfiles
         within the KeyProfile to compute correlations for. An example
         `attribute_names` for profile prof.vuvan could be
@@ -72,9 +75,13 @@ def key_cc(
         If True, apply salience pitch-wise bias weights to the score's
         pitch-class distribution.
 
+    miditoolbox_compatible : bool
+        If True, uses the original MIDI Toolbox method of calculation.
+        Default is False.
+
     Returns
     -------
-    List[Tuple[str, Optional[Tuple[float]]]]
+    list[tuple[str, tuple[float]] | None]
         A list of tuples where each tuple contains the attribute name, from
         parameter `attribute_names`, and the corresponding 12-tuple of
         correlation coefficients. If an attribute name does not reference
@@ -86,10 +93,21 @@ def key_cc(
     RuntimeError
         If the score or key profile contains equal pitch weights,
         resulting in correlation not being able to be computed.
+
+    See Also
+    --------
+    - [kkcc][amads.pitch.key.kkcc.kkcc] : MIDI Toolbox-compatible implementation.
+    - [kkkey][amads.pitch.key.kkkey.kkkey] : Mode and tonic of the maximum correlation.
+    - [keymode][amads.pitch.key.keymode.keymode] : Mode only, assuming key of C.
+    - [max_key_cc][amads.pitch.key.max_key_cc.max_key_cc] : Maximum correlation value.
     """
 
+    pcd_data = pitch_class_distribution_1(
+        score, weighted=True, miditoolbox_compatible=miditoolbox_compatible
+    ).data
+
     # Get pitch-class distribution
-    pcd = np.array([pitch_class_distribution_1(score, weighted=False).data])
+    pcd = np.array([pcd_data])
 
     # Apply salience weighting if requested
     if salience_flag:
@@ -165,9 +183,7 @@ def _compute_correlations(
         Correlation coefficients
     """
     # Combine pcd and profile matrix for correlation computation
-    combined_matrix = np.concatenate(
-        (pcd, profile_matrix), axis=0
-    )  # shape (25, 12)
+    combined_matrix = np.concatenate((pcd, profile_matrix), axis=0)
     correlation_matrix = np.corrcoef(combined_matrix)
 
     # Extract correlations between pcd (first row) and all profiles

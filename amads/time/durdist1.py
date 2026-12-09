@@ -4,7 +4,7 @@ Provides the `duration_distribution_1` function.
 
 Can emulate the `ivdurdist1` function in Midi Toolbox.
 
-Original doc: https://citeseerx.ist.psu.edu/document?repid=rep1&type=pdf&doi=6e06906ca1ba0bf0ac8f2cb1a929f3be95eeadfa#page=58
+Original doc: github.com/miditoolbox/1.1/blob/master/documentation/MIDItoolbox1.1_manual.pdf, page 59.
 """
 
 from typing import Union, cast
@@ -25,6 +25,8 @@ def duration_distribution_1(
 ) -> Distribution:
     r"""
     Returns the distribution of note durations in a Score.
+
+    This is an implementation of the durdist1 function in Matlab MIDItoolbox.
 
     Each duration is assigned to a bin according to its value.
 
@@ -152,16 +154,7 @@ def duration_distribution_1(
         cast(bool, ignore_extrema),
         initial_value,
     )  # type: ignore
-    tied_notes = set()
     for note in score.find_all(Note):
-        # Ignore notes that are tied from previous notes by keeping track
-        # of them in a set:
-        if note in tied_notes:
-            # skip tied notes
-            continue
-        if note.tie:
-            # add tied notes to set so we can skip them later
-            tied_notes.add(note)
         h.add_point(note.duration)
     # normalize
     h.normalize()

@@ -3,7 +3,7 @@ Pitch class distribution analysis.
 
 Implements the Midi Toolbox `pcdist1` function.
 
-Original doc: https://citeseerx.ist.psu.edu/document?repid=rep1&type=pdf&doi=6e06906ca1ba0bf0ac8f2cb1a929f3be95eeadfa#page=80.
+Original doc: https://github.com/miditoolbox/1.1/blob/master/documentation/MIDItoolbox1.1_manual.pdf, page 81.
 """
 
 import math
@@ -37,7 +37,7 @@ def duraccent(note: Note) -> float:
     float
         The durational accent value.
     """
-    accent = 1 - math.exp(-note.duration / 0.5) ** 2
+    accent = (1 - math.exp(-note.duration / 0.5)) ** 2
     return accent
 
 
@@ -49,6 +49,8 @@ def pitch_class_distribution_1(
 ) -> Distribution:
     """
     Calculate the pitch-class distribution of a note collection.
+
+    This is an implementation of the pcdist1 function in the Matlab MIDItoolbox.
 
     Parameters
     ----------
@@ -77,7 +79,7 @@ def pitch_class_distribution_1(
     score = cast(Score, score.merge_tied_notes())
     if weighted:
         score.convert_to_seconds()  # need seconds for duraccent calculation
-    initial_value = 1e-12 if miditoolbox_compatible else 0.0
+    initial_value = 0.0
     bin_centers = [float(i) for i in range(12)]  # 25 bins from -12 to +12
     xcategories = CHROMATIC_NAMES
     h = Histogram1D(bin_centers, None, "linear", False, initial_value)

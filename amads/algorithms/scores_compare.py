@@ -3,7 +3,7 @@
 """
 
 from math import isclose
-from typing import cast
+from typing import Tuple, cast
 
 from amads.core.basics import (
     Chord,
@@ -79,21 +79,21 @@ def _score_compare_error(
 def _pitch_dim(event: Event) -> float:
     """compute a number for sorting events if onsets are equal
 
-    We want Clef < KeySignature < Note, and Notes ordered by key_num
+    We want Clef < KeySignature < Note, and Notes ordered by midi_num
     and then alt.
 
-    This function is not completely correct because if two key_nums
+    This function is not completely correct because if two midi_nums
     are very close (on the order of 0.001), and have different alt
     values, they could be returned out of order, but in "normal" music,
-    key_num values are separated by 1 or at least some audible difference.
+    midi_num values are separated by 1 or at least some audible difference.
     """
     if isinstance(event, Clef):
         return -10
     elif isinstance(event, KeySignature):
         return -5
     elif isinstance(event, Note):
-        pitch = cast(Note, event).pitch
-        return pitch.key_num - pitch.alt * 0.001
+        pitch = event.pitch
+        return pitch.midi_num - pitch.alt * 0.001 if pitch else 0
     return 0
 
 
@@ -130,7 +130,7 @@ def _all_but_rests_and_chords(measure: Measure, midi: bool) -> list[Event]:
     return content
 
 
-def scores_compare(score1: Score, score2: Score, midi: bool = False) -> bool:
+def scores_compare(score1: Event, score2: Event, midi: bool = False) -> bool:
     """Compare two Scores for equality.
 
     If they are different, print the first difference found.
@@ -142,6 +142,9 @@ def scores_compare(score1: Score, score2: Score, midi: bool = False) -> bool:
     If midi, EventGroups are allowed to have non-matching durations because
     some MIDI readers fill out duration to even number of measures and others
     do not.  And Staff numbers do not have to match.
+
+    If a note.dynamic is None, it is treated as 100 since this is the default
+    dynamic used when writing MIDI files in the absence of a dynamic.
 
     Parameters
     ----------
@@ -294,7 +297,7 @@ def scores_compare(score1: Score, score2: Score, midi: bool = False) -> bool:
             return False
         if isinstance(score1, Note):
             score2 = cast(Note, score2)
-            if (midi and (score1.key_num != score2.key_num)) or (
+            if (midi and (score1.midi_num != score2.midi_num)) or (
                 (not midi) and (score1.pitch != score2.pitch)
             ):
                 _score_compare_error(
@@ -306,7 +309,10 @@ def scores_compare(score1: Score, score2: Score, midi: bool = False) -> bool:
                     "pitch is",
                 )
                 return False
-            if score1.dynamic != score2.dynamic:
+            # dynamic match if one and only one score has None
+            if ((score1.dynamic is None) == (score2.dynamic is None)) and (
+                score1.dynamic != score2.dynamic
+            ):
                 _score_compare_error(
                     "Note velocities do not match:",
                     score1,
@@ -359,24 +365,24 @@ def scores_compare(score1: Score, score2: Score, midi: bool = False) -> bool:
                     return False
                 return True
         elif isinstance(score1, TimeSignature):
-            score2 = cast(TimeSignature, score2)
-            if score1.upper != score2.upper:
+            ts2 = cast(TimeSignature, score2)
+            if score1.upper != ts2.upper:
                 _score_compare_error(
                     "TimeSignature uppers do not match:",
                     score1,
                     score1.upper,
-                    score2,
-                    score2.upper,
+                    ts2,
+                    ts2.upper,
                     "upper is",
                 )
                 return False
-            if score1.lower != score2.lower:
+            if score1.lower != ts2.lower:
                 _score_compare_error(
                     "TimeSignature lowers do not match:",
                     score1,
                     score1.lower,
-                    score2,
-                    score2.lower,
+                    ts2,
+                    ts2.lower,
                     "lower is",
                 )
                 return False
@@ -416,3 +422,198 @@ def scores_compare(score1: Score, score2: Score, midi: bool = False) -> bool:
             return False
 
     return True
+
+
+def _report_unmatched(
+    silent: bool,
+    heading: bool,
+    name: str,
+    unmatched: Note,
+    name1: str,
+    name2: str,
+    early_stop: bool,
+):
+    if silent:
+        return
+    if not heading:
+        print(f"Score differences found comparing {name1} to {name2}:")
+    print(f"    Unmatched note in {name}:", unmatched)
+    if early_stop:
+        print("    Stopping after first mismatch.")
+    return True
+
+
+def notes_compare(
+    score1: Score,
+    name1: str,
+    score2: Score,
+    name2: str,
+    check_offsets: bool = True,
+    spelling: bool = False,
+    tolerance: float = 0.001,
+    early_stop: bool = False,
+    silent: bool = False,
+) -> Tuple[bool, list[Note], list[Note], float, float]:
+    """Compare the notes in two Scores for approximate pitch and time match.
+
+    This function ignores score structure and parts. It only compares extracted
+    notes. Options allow you to: ignore small time differences, ignore duration,
+    and/or ignore pitch spellings.
+
+    By default, two notes are considered a match if their pitches are equal
+    and their onset and offset times are within tolerance of each other. If
+    check_offsets is False, then only onsets are compared. If spelling is True,
+    then pitch spelling (e.g. F# vs Gb) is also compared.
+
+    Normally, tolerance is expected to be small (e.g. 0.001 seconds) to allow
+    for small time differences and possible reordering of notes in chords. If
+    tolerance is large, run time will suffer due to linear search for matches
+    within time span determined by tolerance, and the "greedy" matching
+    strategy may not find the "best" match, leading to reports of mismatched
+    notes that really had a good match but where "true" matching note was
+    paired with some other note further away in time. This would imply that
+    some "true" mismatch was not reported because a poor match was found.
+    We believe that the algorithm will find the optimal *number* of matches
+    but not the optimal (minimum) max_onset_diff or max_offset_diff for that
+    number of matches. (Proof or counterexample is welcome!)
+
+    Ties are tricky: if the score has no ties, we can extract all the notes
+    and compare them. When we return unmatched notes, they will reference
+    the actual Note objects in the score. But if there *are* ties, we have
+    to remove the ties, which creates a copy of the score. Then, unmatched
+    notes will *not* reference the original Note objects in the score.
+    Instead, unmatched notes will be Notes in the copied score without ties.
+    This can be confusing, so we search both scores for tied notes and
+    only copy a score if a tie is found.
+
+    Parameters
+    ----------
+    score1 : Score
+        First score to compare
+    name1 : str
+        A name for the first score, used in error messages.
+    score2 : Score
+        Second score to compare
+    name2 : str
+        A name for the second score, used in error messages.
+    check_offsets : bool, optional
+        If True, compare note offsets as well as onsets, by default True.
+    spelling : bool, optional
+        If True, compare pitch spelling as well as pitch class,
+        by default False.
+    tolerance : float, optional
+        Maximum allowed difference in onsets and offsets for notes to be
+        considered a match, by default 0.001 seconds.
+    early_stop : bool, optional
+        If True, stop at the first mismatch and return.
+    silent : bool, optional
+        If True, do not print unmatched notes, by default False.
+
+    Returns
+    -------
+    Tuple[bool, list[Note], list[Note], max_onset_diff, max_offset_diff]
+        A tuple containing a boolean indicating whether the notes match,
+        a list of unmatched notes from score1, a list of unmatched notes
+        from score2, the maximum onset time difference observed between
+        matched notes and the maximum offset time difference observed
+        between matched notes.
+
+    Raises
+    ------
+    ValueError
+        If scores do not have the same units (quarters or seconds).
+
+    <small>**Author**: Roger B. Dannenberg</small>
+    """
+    heading = False  # have we printed a heading for unmatched reports?
+    if score1.units_are_seconds != score2.units_are_seconds:
+        raise ValueError("Scores must have the same unit type.")
+    notes1 = score1.get_sorted_notes()
+    notes2 = score2.get_sorted_notes()
+    unmatched1 = []
+    unmatched2 = []
+    max_onset_diff = 0.0
+    max_offset_diff = 0.0
+    i_min = 0  # index of first note in notes2 that is within tolerance of
+    # current note in notes1
+    candidates = []  # list of candidate notes in notes2 that are not matched
+    # yet and within tolerance
+    # algorithm: for each note in score1, remove from candidates any notes
+    # that are too early and move them to unmatched2, then extend candidates
+    # with any notes that are now within tolerance, then search candidates
+    # for a match, and if found, remove from candidates. If no match is found,
+    # append the note from score1 to unmatched1. If early_stop is True, stop
+    # at the first mismatch and return.
+    for n1 in notes1:
+        # remove unmatchable notes from candidates and move to unmatched2
+        while (
+            len(candidates) > 0 and candidates[0].onset < n1.onset - tolerance
+        ):
+            unmatched2.append(candidates[0])
+            heading = _report_unmatched(
+                silent, heading, name2, candidates[0], name1, name2, early_stop
+            )
+            if early_stop:
+                return (
+                    False,
+                    unmatched1,
+                    unmatched2,
+                    max_onset_diff,
+                    max_offset_diff,
+                )
+            candidates.pop(0)
+        # add new candidates within tolerance
+        while (
+            i_min < len(notes2) and notes2[i_min].onset <= n1.onset + tolerance
+        ):
+            candidates.append(notes2[i_min])
+            i_min += 1
+
+        for c in candidates:
+            if (
+                (
+                    (not spelling)
+                    and (c.midi_num == n1.midi_num)
+                    or (c.pitch == n1.pitch)
+                )
+                and (abs(c.onset - n1.onset) < tolerance)
+                and (
+                    (not check_offsets)
+                    or (abs(c.offset - n1.offset) < tolerance)
+                )
+            ):
+                candidates.remove(c)
+                max_onset_diff = max(max_onset_diff, abs(c.onset - n1.onset))
+                max_offset_diff = max(
+                    max_offset_diff, abs(c.offset - n1.offset)
+                )
+                break
+        else:
+            unmatched1.append(n1)
+            heading = _report_unmatched(
+                silent, heading, name1, n1, name1, name2, early_stop
+            )
+            if early_stop:
+                return (
+                    False,
+                    unmatched1,
+                    unmatched2,
+                    max_onset_diff,
+                    max_offset_diff,
+                )
+    # any remaining candidates are unmatched in score2
+    for c in candidates:
+        unmatched2.append(c)
+        heading = _report_unmatched(
+            silent, heading, name2, c, name1, name2, early_stop
+        )
+        if early_stop:
+            return (
+                False,
+                unmatched1,
+                unmatched2,
+                max_onset_diff,
+                max_offset_diff,
+            )
+    result = len(unmatched1) == 0 and len(unmatched2) == 0
+    return (result, unmatched1, unmatched2, max_onset_diff, max_offset_diff)

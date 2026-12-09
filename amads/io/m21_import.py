@@ -1,3 +1,4 @@
+import copy
 import warnings
 from math import isclose
 from pathlib import Path
@@ -8,6 +9,7 @@ from music21 import (
     chord,
     clef,
     converter,
+    expressions,
     instrument,
     key,
     note,
@@ -30,20 +32,252 @@ from amads.core.basics import (
     TimeSignature,
 )
 from amads.io.m21_show import music21_show
+from amads.io.readscore import _finish_import
 
-tied_notes = {}  # temporary data to track tied notes, this is a mapping
-# from key number to Note object for notes that originate a tie. When we
-# see a note that ends or continues a tie, we look up the origin of the
-# tie in this dictionary and link it to the note that ends or continues
-# the tie. Note that we do not encode 'let-ring' or 'continue-let-ring'
-# in the AMADS data model, so we ignore those cases.
-#     It is possible for notes to overlap in time and be tied. What ties
-# to what in Music21 (as well as MIDI files) is ambiguous in this case,
-# but ignoring overlapping ties would create multiple notes when there
-# was only one in the MIDI file, so when there is overlap, we map from
-# pitch to a list of notes that originate unterminated ties for this
-# pitch. When a tie is terminated, we tie from the first note in the
-# list. (First-in-first-out).
+
+class _TiedNotes:
+    """Temporary data to track tied notes.
+
+    This is a mapping from key number to Note object for notes that
+    originate a tie. When we see a note that ends or continues a tie, we
+    look up the origin of the tie in this dictionary and link it to the note
+    that ends or continues the tie. Note that we do not encode 'let-ring' or
+    'continue-let-ring' in the AMADS data model, so we ignore those cases.
+
+    You might expect that if you encounter a tied note at a certain
+    pitch, then the next note at that pitch would be the note that the tie
+    connects to, but surprisingly, things are not so simple. As far as I
+    can tell, the order of notes is pretty arbitrary, maybe because of
+    voices, which are apparently created when notes are tied or beamed or
+    have stems in opposite directions, or even when you have notes of
+    different durations that overlap.
+
+    In any case, it seems to be ambiguous how ties connect. (Music
+    notation itself is ambiguous, e.g., does a tie from a chord to a chord
+    tie all notes in the chords or just one?) When we get a "start" tie
+    for pitch P, we set tied_notes[P] to the corresponding AMADS Note. If
+    tied_notes[P] already exists, we convert it to a list and put the Note
+    on the list. Then, when we find a note that continues or ends a tie,
+    we search tied_notes[P] for the best match, noting that tied notes
+    are not necessarily adjacent (n1.offset may not be exactly n2.onset).
+    """
+
+    tied_notes: Dict[int, Note | list[Note]]
+
+    def __init__(self):
+        self.tied_notes = {}
+
+    def insert_start_note(self, midi_num: int, note: Note) -> None:
+        if midi_num in self.tied_notes:
+            tied_note = self.tied_notes[midi_num]
+            if isinstance(tied_note, list):
+                tied_note.append(note)
+            else:
+                self.tied_notes[midi_num] = [tied_note, note]
+        else:
+            self.tied_notes[midi_num] = note
+
+    def find_and_remove_predecessor(
+        self, choices: list[Note], note: Note
+    ) -> Optional[Note]:
+        """find closest thing to an immediate predecessor to note in choices"""
+        # this will search for the note p in choices with an offset that is
+        # closest to the onset of note, i.e., where p and note are adjacent.
+        # Strangely, a grace note with duration zero has its onset equal
+        # to its offset, so it is "adjacent" to itself. Be careful not to
+        # tie a grace note to itself. Another strange possibility is a grace
+        # tied to a grace tied to a longer note. Both the 2nd grace and the
+        # longer note are "adjacent" to the first grace note, but we want to
+        # tie to the 2nd grace note so it can then tie to the longer note.
+        best = None
+        best_delta = 999999.0
+        for candidate in choices:
+            if (
+                note != candidate
+                and abs(note.onset - candidate.offset) < best_delta
+            ):
+                # test durations and tie to the shortest
+                if not best or candidate._duration < best._duration:
+                    best = candidate
+        if best is None:
+            return None
+        # now remove pred from tied_notes
+        choices.remove(best)
+        return best
+
+    def continue_note(self, midi_num: int, note: Note) -> None:
+        origin = None
+        if midi_num in self.tied_notes:
+            origin = self.tied_notes[midi_num]
+            # print("continue_note: origin", origin, "note", note)
+            if isinstance(origin, list):
+                origin_note = self.find_and_remove_predecessor(origin, note)
+                origin.append(note)  # this note is tied to something too
+                origin = origin_note  # origin might now be None
+            else:  # there is only one note that can be the predecessor.
+                # since note is labeled "continue", it becomes a predecessor
+                self.tied_notes[midi_num] = note
+            if origin is not None:
+                if abs(note.onset - origin.offset > 0.1):
+                    warnings.warn(
+                        f"music21 note (midi_num {midi_num} at beat "
+                        f"{note.onset} continues a tie but the best "
+                        f"candidate for its predecessor (at beat "
+                        f"{origin.onset} is not adjacent. It ends at "
+                        f"beat {origin.offset}. Tying to it anyway."
+                    )
+                origin.tie = note
+        if origin is None:
+            warnings.warn(
+                f"music21 note (midi_num {midi_num} at beat"
+                f" {note.onset}) continues a tie, but there is no"
+                " start note for that pitch. The tie is ignored."
+            )
+
+    def stop_note(self, midi_num: int, note: Note) -> None:
+        origin = None
+        if midi_num in self.tied_notes:
+            origin = self.tied_notes[midi_num]
+            if isinstance(origin, list):
+                origin_note = self.find_and_remove_predecessor(origin, note)
+                if len(origin) == 1:  # restore to non-list single note
+                    self.tied_notes[midi_num] = origin[0]
+                origin = origin_note  # origin might now be None
+            else:
+                del self.tied_notes[midi_num]  # remove the origin
+            if origin is not None:
+                if abs(note.onset - origin.offset > 0.1):
+                    warnings.warn(
+                        f"music21 note (midi_num {midi_num} at beat "
+                        f"{note.onset} ends a tie but the best "
+                        f"candidate for its predecessor (at beat "
+                        f"{origin.onset} is not adjacent. It ends at "
+                        f"beat {origin.offset}. Tying to it anyway."
+                    )
+                origin.tie = note
+        if origin is None:
+            warnings.warn(
+                f"music21 note (midi_num {midi_num} at beat"
+                f" {note.onset}) ends a tie, but there is no start"
+                " note for that pitch. The tie is ignored."
+            )
+
+    def has_open_ties(self) -> bool:
+        return len(self.tied_notes) > 0
+
+    def get_predecessors(self) -> list[Note]:
+        """Get a list of all the predecessor notes that have not been matched
+        with a note that continues or ends the tie.
+        """
+        preds = []
+        for tied_note in self.tied_notes.values():
+            if isinstance(tied_note, list):
+                preds.extend(tied_note)
+            else:
+                preds.append(tied_note)
+        return preds
+
+
+def _safe_expand_multistaff(score):
+    # This helper rebuilds all parts from the expanded timeline of a single
+    # "master" part. Measure numbers are not reliable across formats (pickup
+    # bars, repeated numbering, Kern's repeated =1 labels), so we map by
+    # original measure index in the master part instead.
+    master_part = score.parts[0]
+    master_measures = list(master_part.getElementsByClass(stream.Measure))
+    if not master_measures:
+        return score
+
+    # Use object identity to map master measures to stable indices.
+    master_measure_indices = {
+        id(measure): index for index, measure in enumerate(master_measures)
+    }
+
+    # Expand at score level first. For some MusicXML files with alternate
+    # endings, part-level expandRepeats can drop ending context that is
+    # preserved when expansion is done on the full score.
+    expanded_score = score.expandRepeats()
+    expanded_master = (
+        expanded_score.parts[0]
+        if hasattr(expanded_score, "parts") and len(expanded_score.parts) > 0
+        else master_part.expandRepeats()
+    )
+    performed_measure_indices = []
+    for measure in expanded_master.getElementsByClass(stream.Measure):
+        origin = (
+            measure.derivation.origin
+            if measure.derivation and measure.derivation.origin
+            else measure
+        )
+        origin_index = master_measure_indices.get(id(origin))
+        if origin_index is None:
+            origin_number = getattr(origin, "number", None)
+            numbered_matches = [
+                index
+                for index, candidate in enumerate(master_measures)
+                if candidate.number == origin_number
+            ]
+
+            # If measure number uniquely identifies a measure in this part,
+            # trust that even when stored offsets differ (which can happen
+            # with some first/second-ending encodings).
+            if len(numbered_matches) == 1:
+                origin_index = numbered_matches[0]
+            else:
+                # Fall back to matching by (number, offset) when measure
+                # numbers are reused (e.g., Kern files with repeated =1).
+                for index in numbered_matches:
+                    candidate = master_measures[index]
+                    if isclose(
+                        candidate.offset,
+                        float(getattr(origin, "offset", -999999.0)),
+                        abs_tol=1e-6,
+                    ):
+                        origin_index = index
+                        break
+        if origin_index is not None:
+            performed_measure_indices.append(origin_index)
+
+    if not performed_measure_indices:
+        return score.expandRepeats()
+
+    new_score = stream.Score()
+
+    for original_part in score.parts:
+        new_part = stream.Part()
+        original_measures = list(
+            original_part.getElementsByClass(stream.Measure)
+        )
+
+        # Copy over non-measure elements (Instruments, Clefs, spanners, etc.)
+        for element in original_part.getElementsNotOfClass(stream.Measure):
+            new_part.insert(element.offset, copy.deepcopy(element))
+
+        # Rebuild this part in the same expanded order as master. append()
+        # would place each measure at the previous measure's highestTime,
+        # which drifts when a measure's content is shorter than its slot, so
+        # place measures using the original spacing between measure offsets.
+        cursor = 0.0
+        for measure_index in performed_measure_indices:
+            if 0 <= measure_index < len(original_measures):
+                original = original_measures[measure_index]
+                copied = copy.deepcopy(original)
+                new_part.insert(cursor, copied)
+                if measure_index + 1 < len(original_measures):
+                    slot = (
+                        original_measures[measure_index + 1].offset
+                        - original.offset
+                    )
+                else:
+                    slot = max(
+                        original.barDuration.quarterLength,
+                        original.highestTime,
+                    )
+                cursor += float(slot)
+
+        new_score.insert(original_part.offset, new_part)
+
+    return new_score
 
 
 def music21_import(
@@ -53,6 +287,7 @@ def music21_import(
     collapse: bool = False,
     show: bool = False,
     group_by_instrument: bool = True,
+    ignore_hidden: bool = False,
 ) -> Score:
     """
     Use music21 to import a file and convert it to a Score.
@@ -72,6 +307,8 @@ def music21_import(
     group_by_instrument : bool, optional
         If True, group parts by instrument name into staffs. Defaults to True.
         See music21_to_score() for more details.
+    ignore_hidden : bool, optional
+        If True, do not read notes marked in MusicXML with `print-object="no"`
 
     Returns
     -------
@@ -88,6 +325,20 @@ def music21_import(
         filename, format=format, forceSource=True, quantizePost=qp
     )
 
+    # Google AI suggests makeNotation to make the score structurally consistent
+    # before expanding if the 2nd staff is repeating the first ending and getting
+    # desynchronized. (Other, more complex methods were also suggested.)
+    # m21score.makeNotation(inPlace=True)
+
+    # But that didn't work, so here is the more complex method.
+    # Humdrum/Kern often has non-unique measure numbers (e.g., many "=1"
+    # barlines), so rebuilding by measure number can duplicate one bar and
+    # corrupt pitch content. Keep the original parsed structure for Kern.
+    if format != "humdrum":
+        m21score = _safe_expand_multistaff(m21score)
+
+    # m21score = m21score.expandRepeats()
+
     # m21score can be an Opus, but this is checked in music21_to_score, so we
     # can ignore the type error here:
     score = music21_to_score(
@@ -97,6 +348,7 @@ def music21_import(
         show,  # type: ignore
         str(filename),
         group_by_instrument=group_by_instrument,
+        ignore_hidden=ignore_hidden,
     )
     return score
 
@@ -114,6 +366,7 @@ def music21_to_score(
     show: bool = False,
     filename: Optional[str] = None,
     group_by_instrument: bool = True,
+    ignore_hidden: bool = False,
 ) -> Score:
     global _staff_id_to_part
     _staff_id_to_part = {}
@@ -142,21 +395,15 @@ def music21_to_score(
     #     to find all Parts whose Staff belong together.
 
     if isinstance(m21score, stream.Part):
-        music21_convert_part(m21score, score, duration)
+        part = music21_convert_part(m21score, score, duration, ignore_hidden)
     elif isinstance(m21score, stream.Score):
-        shared_shift = None  # used to check all parts have same time shift
         for i, m21part in enumerate(m21score.parts):
             if isinstance(m21part, stream.Part):
                 # Convert the music21 part into an AMADS Part and
                 # append it to the Score:
-                part, shift = music21_convert_part(m21part, score, duration)
-                # check that all parts have the same time shift; this should
-                # be true if all first measures have the same number of beats
-                # either as notes or rest or some combination.
-                if shared_shift is not None:
-                    assert isclose(shared_shift, shift, abs_tol=0.001)
-                else:
-                    shared_shift = shift
+                part = music21_convert_part(
+                    m21part, score, duration, ignore_hidden
+                )
                 parts.append(part)
                 m21parts.append(m21part)
                 # if m21part is a PartStaff (subclass of Part), keep
@@ -229,12 +476,162 @@ def music21_to_score(
                 from_part.remove(from_staff)
                 to_part.insert(from_staff)
 
-    if flatten or collapse:
-        score = score.flatten(collapse=collapse)
-    return score
+    return _finish_import(score, flatten, collapse)
 
 
-def music21_convert_note(m21note, measure):
+_trill_types = (
+    expressions.Trill,
+    expressions.TrillExtension,
+    expressions.Turn,
+    expressions.InvertedTurn,
+    expressions.Shake,
+    expressions.Schleifer,
+)
+
+
+def music21_check_trill_details(m21note, expr, note):
+    if expr.nachschlag:
+        note.set("has_nachschlag", True)
+    music21_set_pitch(m21note, expr, note, "trill_pitch")
+
+
+def music21_set_pitch(m21note, expr, note, prop):
+    expr.resolveOrnamentalPitches(m21note)
+    m21pitch = expr.ornamentalPitch
+    note.set(prop, Pitch(m21pitch.midi, m21pitch.alter))
+
+
+def music21_set_pitches(m21note, expr, note, prop):
+    expr.resolveOrnamentalPitches(m21note)
+    m21pitches = expr.ornamentalPitches
+    note.set(prop, [Pitch(p.midi, p.alter) for p in m21pitches])
+
+
+def music21_set_ornaments(m21note, note):
+    """Copy the ornaments (trill, turn, mordent, ...) of a music21 note to an
+    AMADS Note."""
+    if hasattr(m21note, "expressions"):
+        for expr in m21note.expressions:
+            if isinstance(expr, expressions.Trill):
+                note.set("has_trill", True)
+                music21_check_trill_details(m21note, expr, note)
+            elif isinstance(expr, expressions.TrillExtension):
+                note.set("has_trill_extension", True)
+            elif isinstance(expr, expressions.Turn):
+                note.set("has_turn", True)
+                music21_set_pitches(m21note, expr, note, "turn_pitches")
+            elif isinstance(expr, expressions.InvertedTurn):
+                note.set("has_inverted_turn", True)
+                music21_set_pitches(
+                    m21note, expr, note, "inverted_turn_pitches"
+                )
+            elif isinstance(expr, expressions.GeneralMordent):
+                if expr.direction == "up":
+                    note.set("has_mordent", True)
+                    music21_set_pitch(m21note, expr, note, "mordent_pitch")
+                else:
+                    note.set("has_inverted_mordent", True)
+                    music21_set_pitch(
+                        m21note, expr, note, "inverted_mordent_pitch"
+                    )
+            elif isinstance(expr, expressions.Shake):
+                note.set("has_shake", True)
+            elif isinstance(expr, expressions.Schleifer):
+                note.set("has_schleifer", True)
+
+
+def _has_ornament(m21note) -> bool:
+    """True if a music21 note carries ornaments or starts a trill extension."""
+    return bool(getattr(m21note, "expressions", None)) or (
+        _starts_trill_extension(m21note)
+    )
+
+
+def _starts_trill_extension(m21note) -> bool:
+    """True if the music21 note is the first element of a TrillExtension."""
+    # After repeat expansion, spanners may still refer to the original copy
+    # of the note, so compare by equality as well as identity.
+    return any(
+        sp.isFirst(m21note) or sp.getFirst() == m21note
+        for sp in m21note.getSpannerSites([expressions.TrillExtension])
+    )
+
+
+def music21_transfer_hidden_ornaments(measure, hidden_ornaments):
+    """
+    Attach ornaments found on hidden notes to the visible notes they realize.
+
+    MusicXML written by notation software (e.g., the ASAP dataset) often
+    contains a hidden, written-out realization of an ornament (voice 2 with
+    `print-object="no"`), with the trill-mark attached to the first hidden
+    note rather than to the notated note. When hidden notes are omitted, the
+    ornament is moved to a visible note in the measure starting at the same
+    time, preferring one with the same pitch.
+
+    Parameters
+    ----------
+    measure : Measure
+        The converted measure, containing the visible notes.
+    hidden_ornaments : list of (float, music21.note.Note)
+        Onset and music21 note for each omitted hidden note that has an
+        ornament.
+    """
+    if not hidden_ornaments:
+        return
+    visible = list(measure.find_all(Note))
+    for onset, m21note in hidden_ornaments:
+        candidates = [
+            n for n in visible if isclose(n.onset, onset, abs_tol=0.001)
+        ]
+        if not candidates:
+            continue
+        midi = m21note.pitch.midi
+        same_pitch = [n for n in candidates if n.pitch.midi_num == midi]
+        target = (same_pitch or candidates)[0]
+        music21_set_ornaments(m21note, target)
+        if _starts_trill_extension(m21note):
+            target.set("has_trill_extension", True)
+
+
+def _tremolo_durations(m21obj) -> Optional[list[float]]:
+    """Return the durations that a single-note (slashed-stem) tremolo expands
+    into, or None if m21obj has no tremolo or is too short to subdivide.
+
+    Each slash (mark) halves the note value: 1 mark gives eighths, 2 gives
+    sixteenths, etc., regardless of the written duration, e.g. a half note
+    with 1 mark gives 4 eighths, a quarter with 2 marks gives 4 sixteenths.
+    """
+    total = float(m21obj.duration.quarterLength)
+    for expr in getattr(m21obj, "expressions", ()):
+        if isinstance(expr, expressions.Tremolo) and expr.numberOfMarks > 0:
+            each = 2.0**-expr.numberOfMarks
+            if total <= each + 1e-6:
+                return None
+            count = int(total / each + 1e-6)
+            durations = [each] * count
+            remainder = total - each * count
+            if remainder > 1e-6:
+                durations.append(remainder)
+            return durations
+    return None
+
+
+def _tremolo_tie_types(tie_type: Optional[str], index: int, count: int):
+    """Tie type for piece index of count pieces of a tremolo-expanded note.
+    Only the first piece can continue a tie from the previous note and only
+    the last can start a tie to the next note; inner pieces are untied."""
+    if tie_type is None:
+        return None
+    ties_in = tie_type in ("stop", "continue") and index == 0
+    ties_out = tie_type in ("start", "continue") and index == count - 1
+    if ties_in and ties_out:
+        return "continue"
+    return "stop" if ties_in else "start" if ties_out else None
+
+
+def music21_convert_note(
+    m21note, measure, ignore_hidden, hidden_ornaments=None
+):
     """
     Convert a music21 note into an AMADS Note and append it to the Measure.
 
@@ -244,96 +641,77 @@ def music21_convert_note(m21note, measure):
         The music21 note to convert.
     measure : Measure
         The Measure object to which the converted Note will be appended.
+    ignore_hidden : bool
+        If true, hidden notes are not converted.
+    hidden_ornaments : list, optional
+        If given, omitted hidden notes that have ornaments are appended as
+        (onset, m21note) so the ornaments can be moved to visible notes.
     """
     duration = float(m21note.duration.quarterLength)
     dynamic = m21note.volume.velocity
     if isinstance(dynamic, int):
         dynamic = min(max(dynamic, 1), 127)
-    note = Note(
-        parent=measure,
-        onset=float(measure.onset + m21note.offset),
-        pitch=Pitch(pitch=m21note.pitch.midi, alt=m21note.pitch.alter),
-        duration=duration,
-        dynamic=dynamic,
-    )
-    if m21note.tie is not None:
-        music21_convert_tie(m21note.pitch.midi, note, m21note.tie.type)
+    hidden = m21note.hasStyleInformation and m21note.style.hideObjectOnPrint
+    if hidden and ignore_hidden:
+        if hidden_ornaments is not None and _has_ornament(m21note):
+            hidden_ornaments.append(
+                (float(measure.onset + m21note.offset), m21note)
+            )
+        return 0.0
+
+    pieces = _tremolo_durations(m21note) or [duration]
+    onset = float(measure.onset + m21note.offset)
+    # expand stem with slashes into multiple notes (not done by music21)
+    # for normal notes, the loop body runs once and simply adds one note
+    # to the measure.
+    for i, piece_duration in enumerate(pieces):
+        note = Note(
+            parent=measure,
+            onset=onset,
+            pitch=Pitch(pitch=m21note.pitch.midi, alt=m21note.pitch.alter),
+            duration=piece_duration,
+            dynamic=dynamic,
+        )
+        onset += piece_duration
+        if hidden:
+            note.set("hide_on_print", True)
+        if m21note.duration.isGrace:
+            note.set("is_grace", True)
+            if m21note.duration.slash:
+                note.set("has_slash", True)
+        if i == 0:
+            music21_set_ornaments(m21note, note)
+        if m21note.tie is not None:
+            tie_type = _tremolo_tie_types(m21note.tie.type, i, len(pieces))
+            if tie_type is not None:
+                music21_convert_tie(m21note.pitch.midi, note, tie_type)
+    return measure.onset + m21note.offset + duration
 
 
-def music21_convert_tie(key_num: int, note: Note, tie_type: str) -> None:
+def music21_convert_tie(midi_num: int, note: Note, tie_type: str) -> None:
     """Handle tie to and/or from music21 note
 
     Parameters
     ----------
-    key_num: int
+    midi_num: int
         the MIDI key number (pitch)
     note : Note
         the note we are creating, corresponds to m21note
     tie_type : str
         the tie type, one of "start", "continue", "stop"
     """
+    global tied_notes
+    assert tied_notes is not None  # initialized in music21_convert_part
     if tie_type == "start":
         # Start of a tie
-        if key_num in tied_notes:
-            # If the note is already tied, we should not see "start":
-            import warnings
-
-            warnings.warn(
-                f"music21 note (key_num {key_num} at beat"
-                f" {note.onset}) starts a tie, but there is already"
-                " an open tie for that pitch. Maybe MIDI file has"
-                " multiple note-on events without an intervening"
-                " note-off event."
-            )
-            # make a list of started ties
-            tied_note = tied_notes[key_num]
-            if isinstance(tied_note, list):
-                tied_note.append(note)
-            else:
-                tied_notes[key_num] = [tied_note, note]
-        else:
-            tied_notes[key_num] = note
+        tied_notes.insert_start_note(midi_num, note)
     elif tie_type == "continue":  # Continuation of a tie
-        if key_num in tied_notes:
-            origin = tied_notes[key_num]
-            if isinstance(origin, list):
-                origin_note = origin.pop(0)
-                origin_note.tie = note
-                origin.append(note)  # this note is tied to something too
-                origin = origin_note
-            else:
-                tied_notes[key_num] = note  # to be continued :-)
-            origin.tie = note
-        else:  # missing start note
-            import warnings
-
-            warnings.warn(
-                f"music21 note (key_num {key_num} at beat"
-                f" {note.onset}) continues a tie, but there is no"
-                " start note for that pitch."
-            )
+        tied_notes.continue_note(midi_num, note)
     elif tie_type == "stop":  # End of a tie
-        if key_num in tied_notes:
-            origin = tied_notes[key_num]
-            if isinstance(origin, list):
-                origin_note = origin.pop(0)
-                if len(origin) == 1:  # restore to non-list single note
-                    tied_notes[key_num] = origin[0]
-                origin = origin_note
-            else:
-                del tied_notes[key_num]  # remove the origin
-            origin.tie = note
-        else:  # missing start note
-            import warnings
-
-            warnings.warn(
-                f"music21 note (key_num {key_num} at beat"
-                f" {note.onset}) ends a tie, but there is no start"
-                " note for that pitch."
-            )
+        tied_notes.stop_note(midi_num, note)
 
 
-def music21_convert_rest(m21rest, measure):
+def music21_convert_rest(m21rest, measure, ignore_hidden):
     """
     Convert a music21 rest into an AMADS Rest and append it to the Measure.
 
@@ -344,6 +722,13 @@ def music21_convert_rest(m21rest, measure):
     measure : Measure
         The Measure object to which the converted Rest will be appended.
     """
+    if (
+        m21rest.hasStyleInformation
+        and m21rest.style.hideObjectOnPrint
+        and ignore_hidden
+    ):
+        return 0.0
+
     duration = float(m21rest.quarterLength)
     # Create a new Rest object and associate it with the Measure
     Rest(
@@ -351,9 +736,10 @@ def music21_convert_rest(m21rest, measure):
         onset=float(measure.onset + m21rest.offset),
         duration=duration,
     )
+    return measure.onset + m21rest.offset + duration
 
 
-def music21_convert_chord(m21chord, measure, offset):
+def music21_convert_chord(m21chord, measure, offset, ignore_hidden):
     """
     Convert a music21 chord into an AMADS Chord and append it to the Measure.
     Apparently, chord notes cannot be tied, so we ignore ties.
@@ -364,22 +750,60 @@ def music21_convert_chord(m21chord, measure, offset):
         The music21 chord to convert.
     measure : Measure
         The Measure object to which the converted Chord will be appended.
+    ignore_hidden: bool
+        Whether to include hidden notes
     """
+
+    # A music21 Chord holds individual Notes, each with its own style, so
+    # individual chord notes can be hidden even if the chord is not.
+    def is_hidden(m21obj):
+        return m21obj.hasStyleInformation and m21obj.style.hideObjectOnPrint
+
+    if is_hidden(m21chord) and ignore_hidden:
+        return 0.0
+
+    m21notes = [
+        n for n in m21chord.notes if not (ignore_hidden and is_hidden(n))
+    ]
+    if not m21notes:  # every note in the chord is hidden
+        return 0.0
+
     duration = float(m21chord.quarterLength)
-    chord = Chord(
-        parent=measure,
-        onset=float(measure.onset + m21chord.offset),
-        duration=duration,
-    )
-    for pitch in m21chord.pitches:
-        note = Note(
-            parent=chord,
-            onset=float(measure.onset + m21chord.offset),
-            pitch=Pitch(pitch=pitch.midi, alt=pitch.alter),
-            duration=duration,
-        )
-        if m21chord.tie is not None:
-            music21_convert_tie(pitch.midi, note, m21chord.tie.type)
+    pieces = _tremolo_durations(m21chord) or [duration]
+    onset = float(measure.onset + m21chord.offset)
+    chords = []
+    # as with notes, chords can have slash through the stem, which is expanded
+    # into multiple chords. For normal cases, the loop body runs once and
+    # simply adds one chord to the measure, populating it with the notes of
+    # the music21 chord.
+    for i, piece_duration in enumerate(pieces):
+        chord = Chord(parent=measure, onset=onset, duration=piece_duration)
+        chords.append(chord)
+        for m21note in m21notes:
+            pitch = m21note.pitch
+            note = Note(
+                parent=chord,
+                onset=onset,
+                pitch=Pitch(pitch=pitch.midi, alt=pitch.alter),
+                duration=piece_duration,
+            )
+            if is_hidden(m21note):
+                note.set("hide_on_print", True)
+            if m21note.tie is not None:
+                tie_type = _tremolo_tie_types(m21note.tie.type, i, len(pieces))
+                if tie_type is not None:
+                    music21_convert_tie(pitch.midi, note, tie_type)
+        onset += piece_duration
+
+    # Some MusicXML arpeggiation marks are represented by music21 as
+    # ArpeggioMarkSpanner rather than per-chord ArpeggioMark expressions.
+    if any(
+        isinstance(exp, expressions.ArpeggioMark)
+        for exp in m21chord.expressions
+    ) or m21chord.getSpannerSites(expressions.ArpeggioMarkSpanner):
+        chords[0].set("rolled", True)
+
+    return measure.onset + m21chord.offset + duration
 
 
 def update_part_instrument(caller_id, part, m21instr):
@@ -418,9 +842,61 @@ def _remove_clef_from_measure(measure: Measure, onset: float) -> None:
         measure.remove(elem)
 
 
+def _get_amads_clef_name(
+    m21clef: clef.Clef,
+) -> tuple[str, Optional[tuple[str, int, int]]]:
+    """Convert a music21 clef name to an AMADS clef name."""
+    m21clef_name = m21clef.name.lower()
+    # music21 uses "French Violin" but AMADS uses "french_violin
+    if m21clef_name == "frenchviolin":
+        m21clef_name = "french_violin"
+    # check that the clef is one of the ones we support:
+    parameters = None
+    if m21clef_name not in Clef._clef_info:
+        warnings.warn(
+            f"Music21 clef {m21clef_name} is not one of the clefs"
+            ' supported by AMADS. Using "constructed"'
+        )
+        m21clef_name = "constructed"
+    else:
+        if m21clef_name == "treble" and m21clef.octaveChange == 2:
+            # music21 does not have a "treble15va" clef, but amads does
+            m21clef_name = "treble15va"  # probable name, but we'll still check
+        elif m21clef_name == "bass":
+            if m21clef.octaveChange == 2:
+                m21clef_name = "bass15va"
+            elif m21clef.octaveChange == -2:
+                m21clef_name = "bass15vb"
+        name_info = Clef._clef_info[m21clef_name]
+        # check that the clef parameters match what we expect for this clef
+        if (
+            m21clef.sign != name_info[0]
+            or m21clef.line != name_info[1]
+            or m21clef.octaveChange != name_info[2]
+        ):
+            warnings.warn(
+                f"Music21 clef {m21clef_name} has parameters "
+                f"(sign {m21clef.sign}, line {m21clef.line}, octave change "
+                f"{m21clef.octaveChange}) that do not match the expected "
+                "parameters for this clef name. Using"
+                ' "constructed" instead of "{m21clef_name}".'
+            )
+            m21clef_name = "constructed"
+    if m21clef_name == "constructed":
+        parameters = (m21clef.sign, m21clef.line, m21clef.octaveChange)
+        assert parameters[0] is not None and parameters[1] is not None
+        parameters = cast(tuple[str, int, int], parameters)
+
+    return m21clef_name, parameters
+
+
 def append_items_to_measure(
-    measure: Measure, source: stream.Stream, offset: float
-) -> None:
+    measure: Measure,
+    source: stream.Stream,
+    offset: float,
+    ignore_hidden,
+    hidden_ornaments=None,
+) -> float:
     """
     Append items from a source to the Measure.
 
@@ -430,12 +906,22 @@ def append_items_to_measure(
         The Measure object to which items will be appended.
     source : music21.stream.Stream
         The source stream containing items to append.
+    hidden_ornaments : list, optional
+        Collects (onset, m21note) for omitted hidden notes with ornaments.
     """
+    endq = 0.0  # maximum end time of any element, in quarters
     for element in source.iter():
         if isinstance(element, note.Note):
-            music21_convert_note(element, measure)
+            endq = max(
+                endq,
+                music21_convert_note(
+                    element, measure, ignore_hidden, hidden_ornaments
+                ),
+            )
         elif isinstance(element, note.Rest):
-            music21_convert_rest(element, measure)
+            endq = max(
+                endq, music21_convert_rest(element, measure, ignore_hidden)
+            )
         elif isinstance(element, m21TimeSignature):
             # Create a TimeSignature object and insert into the score
             # if the TimeSignature changes at this time:
@@ -449,9 +935,17 @@ def append_items_to_measure(
                 )
             # what TimeSignature is in effect?
             ts = measure.time_signature()
-            if ts.upper != upper or ts.lower != lower:
+            if ts is None:
+                # there may be a bug here: the score has no time signature yet,
+                # but there is a time signature in this measure of the music21
+                # score. We *could* retroactively assert a default 4/4 time
+                # signature for the score, but instead we will just add the
+                # time signature for this measure:
+                ts = TimeSignature(measure.onset, upper, lower)
+                measure.score.append_time_signature(ts)  # type: ignore
+            elif ts.upper != upper or ts.lower != lower:
                 last_ts = measure.score.time_signatures[-1]  # type: ignore
-                if last_ts.time > measure.onset:
+                if last_ts.quarters > measure.onset:
                     warnings.warn(
                         "Encountered a new Music21 time signature"
                         " placed BEFORE an earlier time signature:"
@@ -475,12 +969,30 @@ def append_items_to_measure(
             # measure
             _remove_clef_from_measure(measure, measure.onset + element.offset)
             # Create a Clef object and associate it with the Measure
-            Clef(measure, measure.onset + element.offset, clef=element.name)
+            name, clef_parameters = _get_amads_clef_name(element)
+            # print("music21_convert_measure: adding clef", name, "at offset",
+            #       element.offset)
+            # print("    clef sign", element.sign, "line", element.line,
+            #       "octave change", element.octaveChange,
+            #       "parameters", clef_parameters)
+            Clef(measure, measure.onset + element.offset, name, clef_parameters)
         elif isinstance(element, chord.Chord):
-            music21_convert_chord(element, measure, offset)
+            endq = max(
+                endq,
+                music21_convert_chord(element, measure, offset, ignore_hidden),
+            )
         elif isinstance(element, stream.Voice):
             # Voice containers are ignored, so promote contents to the Measure
-            append_items_to_measure(measure, element, offset + element.offset)
+            endq = max(
+                endq,
+                append_items_to_measure(
+                    measure,
+                    element,
+                    offset + element.offset,
+                    ignore_hidden,
+                    hidden_ornaments,
+                ),
+            )
         elif isinstance(element, tempo.MetronomeMark):
             # update tempo
             time_map = measure.score.time_map  # type: ignore (measure has
@@ -512,9 +1024,10 @@ def append_items_to_measure(
                 "Music21_convert_measure ignoring non-Note element"
                 f" {element} : {element.__class__}."
             )
+    return endq
 
 
-def music21_convert_measure(m21measure, staff):
+def music21_convert_measure(m21measure, staff, ignore_hidden):
     """
     Convert a music21 measure into an AMADS Measure and append it to the Staff.
 
@@ -525,7 +1038,9 @@ def music21_convert_measure(m21measure, staff):
     staff : Staff
         The Staff object to which the converted Measure will be appended.
     """
-    # Create a new Measure object and associate it with the Staff
+    # Create a new Measure object and associate it with the Staff. The
+    # measure duration is tricky: for a truncated 1st ending measure, for
+    # example, duration, barDuration, and highestTime give wrong answers.
     measure = Measure(
         parent=staff,
         onset=m21measure.offset,
@@ -533,11 +1048,28 @@ def music21_convert_measure(m21measure, staff):
     )
 
     # Iterate over elements in the music21 measure
-    append_items_to_measure(measure, m21measure, m21measure.offset)
+    hidden_ornaments: list = []
+    highest_time = append_items_to_measure(
+        measure, m21measure, m21measure.offset, ignore_hidden, hidden_ornaments
+    )
+    music21_transfer_hidden_ornaments(measure, hidden_ornaments)
+    # now that we know what's in it, fix the duration to actual duration.
+    # Some real-world MusicXML files have content (e.g. tuplet figuration,
+    # notation errors) that runs slightly or significantly past the
+    # notated measure duration. Rather than crash, extend the measure to
+    # fit the content and warn so the discrepancy is visible.
+    content_duration = highest_time - measure.onset
+    if content_duration > measure.duration + 0.001:
+        warnings.warn(
+            "Music21 measure content extends beyond the notated measure"
+            f" duration at onset {measure.onset}: notated duration is"
+            f" {measure.duration} but content ends at {content_duration}."
+        )
+    measure.duration = max(content_duration, measure.duration)
     return measure
 
 
-def music21_convert_part(m21part, score, duration):
+def music21_convert_part(m21part, score, duration, ignore_hidden):
     """
     Convert a music21 part into an AMADS Part and append it to the Score.
 
@@ -547,6 +1079,10 @@ def music21_convert_part(m21part, score, duration):
         The music21 part to convert.
     score : Score
         The Score object to which the converted Part will be appended.
+    duration:
+        duration for the Part
+    ignore_hidden: bool
+        whether to convert objects marked `print-object="no"`
     """
     global tied_notes  # temporary data to track tied notes
     # Create a new Part object and associate it with the Score
@@ -557,59 +1093,24 @@ def music21_convert_part(m21part, score, duration):
         name = None
     part = Part(parent=score, instrument=name, duration=duration)
     staff = Staff(parent=part)  # Assuming a single staff for simplicity
-    tied_notes.clear()
+    tied_notes = _TiedNotes()  # reset tied notes tracking for this part
     # Iterate over elements in the music21 part
     for element in m21part.iter():
         if isinstance(element, stream.Measure):
             # Convert music21 Measure to our Measure class
-            music21_convert_measure(element, staff)
+            music21_convert_measure(element, staff, ignore_hidden)
         elif isinstance(element, instrument.Instrument):
             update_part_instrument("FOUND INSTRUMENT IN PART", part, element)
         else:
             warnings.warn(
                 f"music21_convert_part ignoring non-Measure element: {element}"
             )
-    if len(tied_notes.keys()) > 0:
+    if tied_notes.has_open_ties():
         warnings.warn(
             f"music21_convert_part: tied notes in {part} from these"
             f" notes were not closed at the end of the part:"
-            f" {tied_notes.values()}"
+            f" {tied_notes.get_predecessors()}"
         )
-    tied_notes.clear()
+    tied_notes = None  # type: ignore , free memory used by tied notes tracking
     staff.offset = staff.content[-1].offset
-
-    shift = 0  # how much did we shift to make a full measure 1?
-
-    # expand first measure to a full measure if necessary
-    # what is the maximum offset of the first measure?
-    if len(staff.content) > 0:
-        m1 = staff.content[0]
-        m1 = cast(Measure, m1)
-        max_offset = 0
-        for elem in m1.content:
-            max_offset = max(max_offset, elem.offset)
-        if max_offset < m1.offset - 0.001:  # need to insert rest
-            shift = m1.offset - max_offset
-            for elem in m1.content:
-                if (
-                    isinstance(elem, Note)
-                    or isinstance(elem, Rest)
-                    or isinstance(elem, Chord)
-                ):
-                    elem.time_shift(shift)
-            # insert Rest, Since m1 is first, m1.onset == 0
-            _ = Rest(m1, m1.onset, duration=shift)
-
-            # now, first measure ending may have shifted, so adjust
-            # remainder of the part
-            if len(staff.content) > 1:
-                m2 = staff.content[1]
-                m2 = cast(Measure, m2)
-                shift = m1.offset - m2.onset
-                if shift > 0.001:  # need to shift everything
-                    for m in staff.content[1:]:
-                        m.time_shift(shift)
-            staff.offset = staff.content[-1].offset
-            part.offset = max(part.offset, staff.offset)
-            score.offset = max(score.duration, staff.offset)
-    return part, shift
+    return part

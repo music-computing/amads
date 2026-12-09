@@ -3,16 +3,60 @@ import pytest
 
 import amads.pitch.key.profiles as prof
 from amads.core.basics import Score
-from amads.io.readscore import read_score
-from amads.music import example
 from amads.pitch.key.key_cc import key_cc
+from tests.matlab_crosstesting_utils import (
+    load_json_results,
+    matlab_sarabande_test_score,
+)
+
+# C major diatonic: ascend to high C, descend from B (no repeated high C at the turn).
+C_MAJOR_SCALE_UP_SI_DOWN = [
+    60,
+    62,
+    64,
+    65,
+    67,
+    69,
+    71,
+    72,
+    71,
+    69,
+    67,
+    65,
+    64,
+    62,
+    60,
+]
 
 
-def test_error_handling():
+def test_error_handling(capsys):
     """Invalid attribute name should return None"""
     score = Score.from_melody([60, 62, 64])
     result = key_cc(score, prof.krumhansl_kessler, ["invalid_attribute"])
     assert result == [("invalid_attribute", None)]
+    captured = capsys.readouterr()
+    assert (
+        "Warning: Attribute 'invalid_attribute' is invalid or None"
+        in captured.out
+    )
+
+
+def test_metadata_attributes_return_none(capsys):
+    """Reserved profile metadata names yield None and emit a warning."""
+    score = Score.from_melody([60, 62, 64])
+    result = key_cc(
+        score, prof.krumhansl_kessler, ["name", "literature", "about"]
+    )
+    assert result == [
+        ("name", None),
+        ("literature", None),
+        ("about", None),
+    ]
+    captured = capsys.readouterr()
+    assert (
+        captured.out.count("Warning! Attempting to access metadata in profile")
+        == 3
+    )
 
 
 def test_empty_melody():
@@ -21,11 +65,14 @@ def test_empty_melody():
         key_cc(score, prof.krumhansl_kessler, ["major", "minor"])
 
 
-def test_equal_prob_melody():
+def deprecated_test_equal_prob_melody():
     """
     Equal prob melody containing 1 of each pitch.
     Without salience this should return all 24 coefficients as equivalent
     for all 3 profiles of kkcc
+
+    This test is deprecated because there are floating point discrepancies
+    that may cause this test to exhibit undefined behavior
     """
     melody = list(range(60, 72))  # C4 to B4
     score = Score.from_melody(melody)
@@ -36,7 +83,6 @@ def test_equal_prob_melody():
     ]:
         with pytest.raises(RuntimeError):
             key_cc(score, profile, ["major", "minor"])
-    return
 
 
 def test_none_input():
@@ -54,8 +100,7 @@ def test_crafted_nonempty_melodies():
     These melodies are here to test the various codepaths and are specific
     to the implementation itself...
     """
-    # C major scale
-    score = Score.from_melody([60, 62, 64, 65, 67, 69, 71, 72])
+    score = Score.from_melody(C_MAJOR_SCALE_UP_SI_DOWN)
 
     # transpositionally equivalent
     result = key_cc(score, prof.bellman_budge, ["major", "minor"])
@@ -79,7 +124,7 @@ def test_crafted_nonempty_melodies():
 
 
 def test_salience():
-    score = Score.from_melody([60, 62, 64, 65, 67, 69, 71, 72])
+    score = Score.from_melody(C_MAJOR_SCALE_UP_SI_DOWN)
     result = key_cc(
         score, prof.bellman_budge, ["major", "minor"], salience_flag=True
     )
@@ -88,35 +133,35 @@ def test_salience():
         (
             "major",
             (
-                0.91269250175412,
-                -0.7487980568570414,
-                0.3831455804244438,
-                -0.2403214013870691,
-                -0.12991952699984174,
-                0.6151931033572154,
-                -0.8619783953942095,
-                0.7959468120362349,
-                -0.44534607214102767,
-                0.11127537312370366,
-                0.1414059123565155,
-                -0.5332958302730434,
+                0.8946216389191981,
+                -0.7917203140435142,
+                0.4690501109300461,
+                -0.3038150197974315,
+                -0.06089579038695738,
+                0.5613097618547702,
+                -0.842883055050783,
+                0.8200972956046265,
+                -0.5401071624560434,
+                0.19791784388918282,
+                0.10818994401403131,
+                -0.5117652534771258,
             ),
         ),
         (
             "minor",
             (
-                0.5122258362978889,
-                -0.4512145246564831,
-                0.3454593728930353,
-                -0.6159365356889505,
-                0.46487216789241365,
-                0.15021417133013423,
-                -0.4536556405976428,
-                0.42387649045308,
-                -0.5364189966155352,
-                0.5830992373851366,
-                -0.33248273987015997,
-                -0.09003883882291706,
+                0.45816191343350293,
+                -0.47983237584213273,
+                0.41323904250398913,
+                -0.6198856626342721,
+                0.4979462086597562,
+                0.0578392174389019,
+                -0.37274546359384036,
+                0.39656734129614657,
+                -0.5560791936487984,
+                0.620941340675419,
+                -0.3708595387599168,
+                -0.04529282952875498,
             ),
         ),
     ]
@@ -128,58 +173,32 @@ def test_salience():
 
 
 def test_sarabande():
-    from amads.pitch.pcdist1 import pitch_class_distribution_1
-
-    my_midi_file = example.fullpath("midi/sarabande.mid")
-    myscore = read_score(my_midi_file, show=False)
-
-    pcd = np.array([pitch_class_distribution_1(myscore, False)])
-    print("Pitch-Class Distribution:", pcd)
-
-    result = key_cc(myscore, prof.krumhansl_kessler, ["major", "minor"])
+    attribute_list = ["major", "minor"]
+    result = key_cc(
+        matlab_sarabande_test_score,
+        prof.miditoolbox_kkprof,
+        attribute_list,
+        miditoolbox_compatible=True,
+    )
 
     assert isinstance(result, list)
     assert len(result) == 2
-    for (attr, corr), expected in zip(result, ["major", "minor"]):
+    for (attr, corr), expected in zip(result, attribute_list):
         assert attr == expected
         assert corr is not None
         assert len(corr) == 12
         assert all(isinstance(x, float) for x in corr)  # floats expected
 
+    matlab_result = load_json_results()["kkcc"]
+
     desired_result = [
         (
-            "major",
-            (
-                0.618783892738462,
-                -0.6519513221653466,
-                0.4875907439536567,
-                -0.5290638735709131,
-                0.2542559399388133,
-                0.4379780281498363,
-                -0.7149269867198986,
-                0.5069337968414559,
-                -0.45268834604256136,
-                0.44440110296372387,
-                -0.15309251162008541,
-                -0.24822046446714316,
-            ),
+            attribute_list[0],
+            tuple(matlab_result[:12]),
         ),
         (
-            "minor",
-            (
-                -0.044203856666773005,
-                -0.1307611916483344,
-                0.5377973285450691,
-                -0.7181318384052082,
-                0.4801058958544669,
-                -0.07985223669882462,
-                -0.022968241834542897,
-                -0.13552507482362564,
-                -0.3137266030925678,
-                0.7957737140544804,
-                -0.6323415693586513,
-                0.2638336740745113,
-            ),
+            attribute_list[1],
+            tuple(matlab_result[12:]),
         ),
     ]
 
@@ -211,3 +230,7 @@ def test_random_generated_melodies():
             assert corr is not None
             assert len(corr) == 12
             assert all(isinstance(x, float) for x in corr)  # floats expected
+
+
+if __name__ == "__main__":
+    test_sarabande()

@@ -45,6 +45,8 @@ onsets are optional and default to None. To make this simple example work:
   Measure and the Chord onset is replaced with 1.0, then the Notes
   are shifted to 1.0. If the Measure is then passed in the content of
   a Staff, the Measure and all its content might be shifted again.
+
+<small>**Author**: Roger Dannenberg</small>
 """
 
 import copy
@@ -87,15 +89,15 @@ class Event:
         The containing object or None.
     _onset : float | None
         The onset (start) time.
-    duration : float
-        The duration of the event in quarters or seconds.
+    _duration : float
+        The duration of the (untied) event in quarters or seconds.
     info : Optional[Dict]
         Additional attribute/value information.
     """
-    __slots__ = ["parent", "_onset", "duration", "info"]
+    __slots__ = ["parent", "_onset", "_duration", "info"]
     parent: Optional["EventGroup"]
     _onset: float | None
-    duration: float
+    _duration: float
     info: Optional[Dict]
 
 
@@ -107,7 +109,7 @@ class Event:
         """
         self.parent = None  # set below when inserted into parent
         self._onset = onset
-        self.duration = duration
+        self._duration = duration
         self.info = None
 
         if parent:
@@ -135,9 +137,9 @@ class Event:
     def _event_times(self, dur: bool = True) -> str:
         """produce onset and duration string for __str__
         """
-        duration = self.duration
+        duration = self._duration  # using untied duration
         if duration is not None:
-            duration = f"{self.duration:0.3f}"
+            duration = f"{self._duration:0.3f}"
         return f"{self._event_onset()}, duration={duration}"
 
 
@@ -222,7 +224,7 @@ class Event:
         return (self.info is not None) and (property in self.info)
         
 
-    def time_shift(self, increment: float) -> "Event":
+    def time_shift(self, increment: float, content_only=False) -> "Event":
         """
         Change the onset by an increment.
 
@@ -230,7 +232,8 @@ class Event:
         ----------
         increment : float
             The time increment (in quarters or seconds).
-
+        content_only : bool, optional
+            This parameter is ignored. (See EventGroup.time_shift)
         Returns
         -------
         Event
@@ -306,35 +309,189 @@ class Event:
         self._onset = onset
 
 
-    def _quantize(self, divisions: int) -> "Event":
+    @property
+    def duration(self) -> float:
+        """Retrieve the duration of the event.
+
+        Returns
+        -------
+        float
+            The duration of the event in quarters or seconds.
+        """
+        return self._duration
+
+
+    @duration.setter
+    def duration(self, value: float) -> None:
+        """Set the duration of the event.
+
+        Parameters
+        ----------
+        value : float
+            The new duration of the event in quarters or seconds.
+        """
+        self._duration = value
+
+
+    def _quantize_tied_notes(self, quantized_onset: float,
+                             quantized_offset: float,
+                             divisions: int, dur_divisions: int,
+                             ignore: List["Note"]) -> None:
+        """Quantize a string of tied notes. onset becomes quantized_onset,
+        final note ends at quantized_offset. Unnecessary notes are removed.
+        To make sure notes are processed only once, tied-to notes are appended
+        to the ignore list unless they are deleted. Later, when the tied-to
+        note is encountered in an iteration over the parent's content, the
+        tied-to note will be removed from ignore (to avoid building up a 
+        large list), and this method will not be called.
+        """
+        # gather the tied notes to be quantized and remove them from their
+        # parent so that those that are retained can be inserted in the proper
+        # time ordered position.
+        notes: List["Note"] = []
+        note = self
+        while note is not None:
+            note = cast("Note", note)
+            parent = note.parent
+            parent.remove(note)  # type: ignore
+            # now note has no parent, but later we might want to put the
+            # note back in the parent, so remember the parent like this:
+            note.parent = parent
+            notes.append(note)
+            note = note.tie  # type: ignore
+
+        # special case is when all notes quantize to zero duration: keep the
+        # last note (because if the tie crosses a measure boundary, we want to
+        # extend into the new measure rather then extending a previous note
+        # beyond the duration of the measure. If the result would still extend
+        # outside the parent's duration, we adjust the onset earler so the
+        # note ends at the end of the measure. E.g., with 2 sixteenth notes
+        # tied across a measure boundary, we extend the 2nd one into the
+        # measure if we are quantizing to quarters. But with 2 sixteenth notes
+        # that are oddly tied to form the last 1/8 note of a measure the end
+        # of the measure, we would still drop the first, extend the 2nd note,
+        # but then adjust it back to the last beat of the measure to avoid
+        # placing it beyond the measure duration.
+        if quantized_offset < quantized_onset + 0.0001:  # type: ignore
+            # keep the last note and give it a duration of one quantum
+            keep = notes[-1]
+            keep.onset = quantized_onset
+            keep._duration = 1.0 / dur_divisions
+            ignore.append(keep)  # ignore this when we get to it
+            quantized_offset += 1.0 / dur_divisions
+            measure = keep.measure
+            if measure:
+                max_offset = measure.offset
+                # There's no clear right thing to do here. We want to
+                # quantize within the measure, but the measure could
+                # be shorter than the duration quantum, and onset
+                # quanta may be smaller than duration quanta. This
+                # algorithm "slides" the onset back one onset quantum
+                # at a time until the onset + duration <=
+                # parent.offset after having set duration to one
+                # duration quantum.
+                while quantized_offset > max_offset + 0.0001:
+                    quantized_onset -= 1.0 / divisions
+                    quantized_offset -= 1.0 /divisions
+                # we may be inside a chord -- adjust the chord
+                # time. The Chord onset is not necessily the note
+                # onset, and it's not clear whether the chord should
+                # be constrained to the note or quantized
+                # independently, so this will probably do some odd
+                # things if notes in the chord have different onsets
+                # or durations and get moved around differently. It is
+                # much simpler to flatten the score, removing ties,
+                # measures and chords.
+                if isinstance(keep.parent, Chord):
+                    chord = cast(Chord, keep.parent)
+                    chord.onset = quantized_onset
+            keep.onset = quantized_onset
+            # we saved the original parent in the parent attribute. To insert
+            # into a parent, the parent attribute must be None:
+            parent = keep.parent
+            parent = cast("EventGroup", parent)
+            keep.parent = None
+            parent.insert(keep)
+            return
+
+        # if we get here, we have tied notes spanning at least one quantum
+        # from quantized_onset to quantized_offset. We need to quantize each
+        # note onset and offset, with offset of tied-note equal to the onset
+        # of the tied-to note.  We preserve grace notes, but they have zero
+        # duration, so we need to remember which ones they are:
+        grace_notes = [note for note in notes if note._duration == 0]
+        onset = quantized_onset
+        for note in notes:
+            offset = (round((note.onset + note._duration) * dur_divisions) / 
+                      dur_divisions)
+            note._duration = offset - onset
+            note.onset = onset
+            onset = offset  # offset is the onset of the next (tied-to) note
+
+        # now, remove all notes that quantized to zero duration except for
+        # grace notes:
+        final_notes = [note for note in notes if (note._duration > 0 or 
+                                                  note in grace_notes)]
+
+        # final notes are going into the score. Ignore then when they are
+        # encountered when iterating through their parent's content:
+        for note in final_notes:
+            if note is not self:
+                ignore.append(note)
+
+        # put all final_notes into the score and tie them together
+        for i, note in enumerate(final_notes):
+            if i < len(final_notes) - 1:
+                note.tie = final_notes[i + 1]
+            note = cast("Note", note)
+            parent = note.parent
+            parent = cast("EventGroup", parent)
+            note.parent = None
+            parent.insert(note)
+
+        # debug: print("After _quantize_tied_notes: final", final_notes)
+
+
+    def _quantize(self, divisions: int, dur_divisions : int,
+                  ignore: List["Note"]) -> None:
         """Modify onset and offset to a multiple of divisions per quarter note.
 
-        This method modifies the Event in place. It also handles tied notes.
+        This method modifies the Event in place. It also handles tied notes
+        by quantizing the tied duration, which may result in the removal of
+        notes at the beginning and or ending of the tied chain.
 
-        E.g., use divisions=4 for sixteenth notes. If a
-        Note tied to or from other notes quantizes to a zero
-        duration, reduce the chain of tied notes to eliminate
-        zero-length notes. See Collection.quantize for
-        additional details.
+        Use divisions=4 for sixteenth notes. If a Note tied to or from
+        other notes quantizes to a zero duration, reduce the chain of
+        tied notes to eliminate zero-length notes. See
+        EventGroup.quantize for additional details.
 
-        self.onset and self.duration must be non-None.
+        self.onset and self._duration must be non-None.
 
         Parameters
         ----------
         divisions : int
-            The number of divisions per quarter note, e.g., 4 for
-            sixteenths, to control quantization.
+        The number of divisions per quarter note, e.g., 4 for
+        sixteenths, to control quantization.
+
+        dur_divisions : int
+        The number of divisions per quarter note to use for duration
+        quantization.
+
+        ignore : List["Note"]
+        The list of tied-to notes to ignore during quantization because
+        they have already been quantized.
 
         Returns
         -------
         Event
-            self, after quantization.
+        self, after quantization.
         """
-        if self._onset is None or self.duration is None:
+        if self._onset is None or self._duration is None:
             raise ValueError(
-                "Cannot quantize Event with None onset or duration")
-        self.onset = round(self.onset * divisions) / divisions
-        quantized_offset = round(self.offset * divisions) / divisions
+                "Cannot quantize Event with None onset or _duration")
+        quantized_onset = round(self.onset * divisions) / divisions
+        quantized_offset = (quantized_onset + 
+                round(self.duration * dur_divisions) / dur_divisions)
 
         # tied note cases: Given any two tied notes where the first has a
         # quantized duration of zero, we want to eliminate the first one
@@ -353,46 +510,43 @@ class Event:
         #     Note that since we cannot look back to see if we are at the
         # end of a tie, we need to look forward using Note.tie.
 
-        if (self.duration == 0 and
+        if (self._duration == 0 and
             (not isinstance(self, Note) or self.tie == None)):
-            return self  # do not change duration if it is originally zero
+            return  # do not change duration if it is originally zero
 
-        while isinstance(self, Note) and self.tie:  # check tied-to note:
-            tie = self.tie  # the note our tie connects to
-            onset = round(tie.onset * divisions) / divisions  # type: ignore
-            offset = round(tie.offset * divisions) / divisions  # type: ignore
-            duration = offset - onset  # quantized duration
-            # if we tie from non-zero quantized duration to zero quantized
-            # duration, eliminate the tied-to note
-            if (quantized_offset - self.onset > 0 and   # type: ignore
-                duration == 0):                         # type: ignore
-                self.tie = tie.tie  # in case tie continues
-                # remove tied_to note from its parent
-                if tie.parent:
-                    tie.parent.remove(tie)
-                # print("removed tied-to note", tied_to,
-                #       "because duration quantized to zero")
-            elif quantized_offset - self.onset == 0:    # type: ignore
-                # remove self from its parent; prefer tied_to note
-                # before removing, transfer duration from self to
-                # tied_to to avoid strange case where the tied group
-                # originally had a non-zero duration so we want the
-                # tied_to duration to be non-zero:
-                tie.duration += self.duration
-                if self.parent:
-                    self.parent.remove(self)
-                # tied_to will be revisited and quantized so no more work here
-                return self
-            else:  # both notes have non-zero durations
-                break
+        if isinstance(self, Note):
+            if self in ignore:  # type: ignore - ignore is not None
+                ignore.remove(self)  # type: ignore - ignore is not None
+                return
+            elif self.tie:
+                self._quantize_tied_notes(quantized_onset, quantized_offset,
+                           divisions, dur_divisions, ignore)  # type: ignore
+                return
+            # else not tied or ignored, so quantize note below
 
-        # now that potential ties are handled, set the duration of self
-        if self.duration != 0:  # only modify non-zero durations
-            self.duration = quantized_offset - self.onset  # type: ignore
-            if self.duration == 0:  # do not allow duration to become zero:
-                self.duration = 1 / divisions 
+        # if not in a tied group, set the onset and duration of self
+        self.onset = quantized_onset
+        if self._duration != 0:  # only modify non-zero durations
+            self._duration = quantized_offset - self.onset  # type: ignore
+            if self._duration == 0:  # do not allow duration to become zero:
+                self._duration = 1 / divisions
+                measure = self.measure
+                if (measure and
+                    not isinstance(self, (Score, Part, Staff, Measure))):
+                    max_offset = self.parent.offset  # type: ignore
+                    # same algorithm as in quantized tied notes: slide note
+                    # earlier to stay within parent bounds:
+                    while (not isinstance(self, (Score, Part, Staff, Measure)) and 
+                        quantized_offset > max_offset + 0.0001):
+                        # need to adjust the onset earlier within the parent:
+                        self.onset -= 1.0 / divisions
+                        quantized_offset -= 1.0 / divisions
+                if isinstance(self.parent, Chord):
+                    chord = cast(Chord, self.parent)
+                    chord.onset = quantized_onset
+
         # else: original zero duration remains zero after quantization
-        return self
+        return
 
 
     @property
@@ -433,13 +587,15 @@ class Event:
         time_map : TimeMap
             The TimeMap object used for conversion.
         """
-        if self._onset is None or self.duration is None:
+        if self._onset is None or self._duration is None:
             raise ValueError(
                 "Cannot convert Event with None onset or duration")
+        # be careful to use local _duration and not (tied) duration:
         onset_time = time_map.quarter_to_time(self.onset)       # type: ignore
-        offset_time = time_map.quarter_to_time(self.offset)     # type: ignore
+        offset_time = self.onset + self._duration  # type: ignore
+        offset_time = time_map.quarter_to_time(offset_time)     # type: ignore
         self.onset = onset_time
-        self.duration = offset_time - onset_time
+        self._duration = offset_time - onset_time
 
 
     def _convert_to_quarters(self, time_map: TimeMap) -> None:
@@ -450,13 +606,15 @@ class Event:
         time_map : TimeMap
             The TimeMap object used for conversion.
         """
-        if self._onset is None or self.duration is None:
+        if self._onset is None or self._duration is None:
             raise ValueError(
                 "Cannot convert Event with None onset or duration")
+        # be careful to use local _duration and not (tied) duration:
         onset_quarters = time_map.time_to_quarter(self.onset)
-        offset_quarters = time_map.time_to_quarter(self.offset)
+        offset_quarters = self.onset + self._duration
+        offset_quarters = time_map.time_to_quarter(offset_quarters)
         self.onset = onset_quarters
-        self.duration = offset_quarters - onset_quarters
+        self._duration = offset_quarters - onset_quarters
 
 
     @property
@@ -476,7 +634,12 @@ class Event:
 
     @offset.setter
     def offset(self, offset: float) -> None:
-        """Set the global offset (stop) time.
+        """Set the global offset (stop) time. If this note is tied, only the
+        note's local untied duration will be updated, but the offset property
+        is based on the *tied* duration, so the value returned by offset will
+        not be affected (nor will the onset of the tied-to note). If you want
+        to manipulate total (tied) note durations, it might be best to flatten
+        the score, which removes all ties.
 
         Parameters
         ----------
@@ -485,7 +648,7 @@ class Event:
         """
         if self._onset is None:
             raise ValueError("Event offset undefined (onset is None)")
-        self.duration = offset - self.onset
+        self._duration = offset - self.onset
 
 
     @property
@@ -504,13 +667,14 @@ class Event:
 
     @property
     def score(self) -> Optional["Score"]:
-        """Retrieve the Score containing this event.
+        """Retrieve the Score containing this event, or self if it is a score.
 
         Returns
         -------
         Optional[Score]
             The Score containing this event or None if not found."""
-        p = self.parent
+
+        p = self
         while (p is not None) and (not isinstance(p, Score)):
             p = p.parent
         return p
@@ -632,9 +796,9 @@ class Note(Event):
     _onset : Optional[float]
         The onset (start) time. None represents an unspecified onset.
     duration : float
-        The duration of the note in quarters or seconds. See the
-        property `tied_duration` for the duration of an entire group
-        if the note is the first of a tied group of notes.
+        The duration of the note in quarters or seconds, including all
+        notes in a sequence of tied notes. See the `tie` property. Use
+        `_duration` directly for the duration of this note without any ties.
     pitch :  Pitch | None
         The pitch of the note. Unpitched notes have a pitch of None.
     dynamic : Optional[Union[int, str]]
@@ -643,6 +807,36 @@ class Note(Event):
         Lyric text.
     tie : Optional[Note]
         The note that this note is tied to, if any.
+
+    Grace Notes
+    -----------
+    A grace note is indicated by the property `"is_grace"` which can be
+    accessed using `.get("is_grace", False)`. If true, then you can also
+    query for `"has_slash"` using `.get("has_slash", False)`. If true,
+    this is an acciaccatura; if false, this is an appoggiatura. Note
+    that Music21 incorrectly (at present) defaults to adding a slash
+    when it reads a MusicXML grace tag with no slash attribute, and
+    the acciaccatura/appoggiatura distinction is often ambiguous or
+    incorrect to begin with.
+
+    Other Expressions
+    -----------------
+    Other Note properties are set as follows: `"has_trill"` and
+    `"trill_pitch"` are set for Music21 Trill (`"trill_pitch"` has an
+    AMADS Pitch object as its value); `"has_trill_extension"` is
+    set for TrillExtension. `"has_turn"` and `"turn_pitches"` are set
+    for Turn expressions (`"turn_pitches"` consists of a list with the
+    upper pitch and the lower pitch as AMADS Pitch objects);
+    `"has_inverted_turn"` and `"inverted_turn_pitches"` are set for
+    InvertedTurn expressions (`"inverted_turn_pitches"` consists of a
+    list with the lower pitch and the upper pitch as AMADS Pitch objects);
+    `"has_mordent"` and `"mordent_pitch"` are set for Mordent
+    expressions (`"mordent_pitch"` consists of the upper pitch as an
+    AMADS Pitch object); `"has_inverted_mordent"` and
+    `"inverted_mordent_pitch"` are set for InvertedMordent expressions
+    (`"inverted_mordent_pitch"` consists of the upper pitch as an
+    AMADS Pitch object); `"has_shake"` is set for Shake expressions;
+    and `"has_schleifer"` is set for Schleifer expressions.
     """
     __slots__ = ["pitch", "dynamic", "lyric", "tie"]
     pitch: Optional[Pitch]
@@ -703,22 +897,47 @@ class Note(Event):
 
         return result
 
+    # To debug circular references in ties, rename the attribute tie to _tie
+    # and uncomment the following property and setter:
+    #
+    # @property
+    # def tie(self) -> Optional["Note"]:
+    #     """Retrieve the note that this note is tied to, if any.
+
+    #     Returns
+    #     -------
+    #     Optional[Note]
+    #         The note that this note is tied to, or None if there is no tie.
+    #     """
+    #     return self._tie
+
+
+    # @tie.setter
+    # def tie(self, tied_note: Optional["Note"]) -> None:
+    #     """Set the note that this note is tied to.
+
+    #     Parameters
+    #     ----------
+    #     tied_note : Optional[Note]
+    #         The note that this note is tied to, or None to clear the tie.
+    #     """
+    #     if tied_note is not None and not isinstance(tied_note, Note):
+    #         raise ValueError("tie must be a Note or None")
+    #     if tied_note == self:
+    #         raise ValueError("A note cannot be tied to itself")
+    #     self._tie = tied_note
+
+    
     @property
-    def tied_duration(self) -> Union[float, int]:
-        """Retrieve the duration of the note in quarters or seconds.
+    def duration(self) -> Union[float, int]:
+        """Retrieve the (tied) duration of the note in quarters or seconds.
 
         If the note is the first note of a sequence of tied notes,
         return the duration of the entire sequence. However, if there are
         preceding notes tied to this note, they will not be considered
-        part of the tied sequence. If you want to avoid processing notes
-        that are tied to from earlier notes, you should either use
-        [merge_tied_notes()][amads.core.basics.Score.merge_tied_notes] to
-        eliminate them, or follow the `tie` links and add tied-to notes
-        to a set as you traverse the score so you can ignore them when
-        they are encountered. In some cases, notes can be tied across
-        staves, in which case it might require two passes to (1) find
-        all tied-to notes, and then (2) enumerate the rest of them.
-        [merge_tied_notes()][amads.core.basics.Score.merge_tied_notes]
+        part of the duration. In some cases, notes can be tied across
+        staves, in which case even `find_all(Note)` and `list_all(Note)`
+        can fail. [merge_tied_notes()][amads.core.basics.Score.merge_tied_notes]
         handles this case properly.
         
         Returns
@@ -729,27 +948,25 @@ class Note(Event):
             is returned without checking whether notes are contiguous.
 
         """
-        duration = self.duration
+        duration = self._duration
         if self.tie is not None:  # recursively sum all tied durations:
-            duration += self.tie.tied_duration
+            duration += self.tie.duration
         return duration  # type: ignore (Note duration is always float)
 
 
-    @property
-    def tied_offset(self) -> float:
-        """Retrieve the offset (stop) time of a note or tied group of notes.
+    @duration.setter
+    def duration(self, value: float) -> None:
+        """Set the duration of the note.
 
-        If the note is the first note of a sequence of tied notes,
-        return the offset of the entire sequence. However, if there are
-        preceding notes tied to this note, they will not be considered
-        part of the tied sequence.
-
-        Returns
-        -------
-        float
-            The global offset (stop) time of the note and those it is tied to.
+        Parameters
+        ----------
+        value : float
+            The new duration of the note in quarters or seconds.
         """
-        return self.onset + self.tied_duration  # type: ignore (Note onset is always float)
+        if self.tie:
+            raise ValueError(
+                    "Setting the duration of a tied note is not allowed")
+        self._duration = value
     
 
     def __str__(self) -> str:
@@ -768,8 +985,45 @@ class Note(Event):
         if self.lyric is not None:
             lyric_info = f", lyric={self.lyric}"
 
+        grace_info = ""
+        if self.get("is_grace", False):
+            grace_info = ", gracenote"
+            if self.get("has_slash", False):
+                grace_info += "+slash"
+
+        if self.get("has_trill", False):
+            grace_info += ", trill " + str(self.get("trill_pitch"))
+
+        if self.get("has_trill_extension", False):
+            grace_info += ", trill_ext"
+
+        if self.get("has_mordent", False):
+            grace_info += ", mordent " + str(self.get("mordent_pitch"))
+
+        if self.get("has_inverted_mordent", False):
+            grace_info += (", inverted mordent " +
+                           str(self.get("inverted_mordent_pitch")))
+
+        if self.get("has_turn", False):
+            grace_info += ", turn " + str(self.get("turn_pitches"))
+
+        if self.get("has_inverted_turn", False):
+            grace_info += ", inv.turn " + str(self.get("inverted_turn_pitches"))
+        
+        if self.get("has_shake", False):
+            grace_info += ", shake"
+
+        if self.get("has_schleifer", False):
+            grace_info += ", schleifer"
+
+        if self.get("hide_on_print", False):
+            grace_info += ", hidden"
+
+        if self.get("rolled", False):
+            grace_info += ", rolled"
+
         return (f"Note({self._event_times()}{dynamic_info}{lyric_info}, " +
-                f"pitch={self.name_with_octave}/{self.key_num})")
+                f"pitch={self.name_with_octave}/{self.midi_num}{grace_info})")
 
 
     def show(self, indent: int = 0, file: Optional[TextIO] = None,
@@ -861,7 +1115,7 @@ class Note(Event):
     def octave(self) -> int:
         """Retrieve the octave number of the note.
 
-        The note name is based on `key_num - alt`, e.g., C4 has
+        The note name is based on `midi_num - alt`, e.g., C4 has
         octave 4 while B#3 has octave 3. See also [Pitch.register]
         [amads.core.pitch.Pitch.register].
 
@@ -895,12 +1149,11 @@ class Note(Event):
         if self.pitch is None:
             raise ValueError("Cannot set octave of unpitched note.")
         else:
-            self.pitch = Pitch(self.pitch.key_num + (oct - self.octave) * 12,
-                               self.pitch.alt)
-
+            self.pitch = Pitch(self.pitch.midi_num +  # type: ignore (not None)
+                               (oct - self.octave) * 12, self.pitch.alt)
 
     @property
-    def key_num(self) -> float | int:
+    def midi_num(self) -> float | int:
         """Retrieve the MIDI key number of the note, e.g., C4 = 60.
 
         If the note is unpitched (pitch is None), raise ValueError.
@@ -912,7 +1165,31 @@ class Note(Event):
         """
         if self.pitch is None:
             raise ValueError("Unpitched note has no key number.")
-        return self.pitch.key_num
+        return self.pitch.midi_num  # type: ignore (not None)
+
+
+    def pitch_shift(self, semitones: float) -> "Note":
+        """
+        Shift this note's pitch by a given number of semitones.
+
+        This method does not follow `tie`; only this note is updated.
+        Tied groups should be shifted via `EventGroup.pitch_shift`.
+
+        Parameters
+        ----------
+        semitones : float
+            How far to shift the pitch, in semitones (1 per MIDI note).
+
+        Returns
+        -------
+        Note
+            The object. This method modifies the `Note`.
+        """
+        if self.pitch is None:
+            return self
+        keynum, alt = self.pitch.as_tuple()
+        self.pitch = Pitch(keynum + semitones, alt)
+        return self
 
 
     def enharmonic(self) -> "Pitch":
@@ -1016,13 +1293,18 @@ class Note(Event):
 class TimeSignature:
     """TimeSignature is an element of Score.time_signatures.
     
-    Contains time signature representation and a time in units that match
-    Score._units_are_seconds.
+    Contains time signature representation and a time in quarters,
+    whether or not score.units_are_seconds. This is the notational
+    time signature. TimeSignature.duration gives the nominal duration
+    in quarters, but the actual duration of any given measure is
+    given by Measure.duration, and may differ (for example, the
+    first measure with a pick-up note, or a first ending repeating
+    to a first measure with a pick-up note.)
 
     Parameters
     ----------
-    time : float
-        The time of the TimeSignature.
+    quarters : float
+        The score time in quarters of the TimeSignature.
     upper : Optional[float]
         The “numerator” of the key signature: subdivisions units per
         measure, a number, which may be a fraction. Default is 4.
@@ -1034,19 +1316,20 @@ class TimeSignature:
 
     Attributes
     ----------
-    time : float
-        The time of the TimeSignature
+    quarters : float
+        The score time in quarters of the TimeSignature
     upper : float
         The "numerator" of the key signature: subdivisions per measure.
     lower : int
         The "denominator" of the key signature: a whole number power of 2.
     """
-    __slots__ = ["time", "upper", "lower"]
+    __slots__ = ["quarters", "upper", "lower"]
     upper: float
     lower: int
 
-    def __init__(self, time: float, upper: float = 4.0, lower: int = 4):
-        self.time = time
+    def __init__(self, quarters: float = 0.0,
+                 upper: float = 4.0, lower: int = 4):
+        self.quarters = quarters
         self.upper = upper
         self.lower = lower
 
@@ -1057,12 +1340,12 @@ class TimeSignature:
         upper = self.upper
         if int(upper) == upper:  # convert to integer for better printing
             upper = int(upper)   # but only if it is really an integer
-        return (f"TimeSignature(at {self.time}, " +
+        return (f"TimeSignature(at {self.quarters}, " +
                 f"{self.upper}/{self.lower})")
 
     @property
-    def quarters(self) -> float:
-        """Get duration in quarters.
+    def duration(self) -> float:
+        """Get nominal duration in quarters.
 
         Returns
         -------
@@ -1070,88 +1353,6 @@ class TimeSignature:
             Duration of one full measure of this time signature in quarters.
         """
         return self.upper * 4 / self.lower
-
-
-    def show(self, indent: int = 0,
-             file: Optional[TextIO] = None) -> "TimeSignature":
-        """Display the TimeSignature information.
-
-        Parameters
-        ----------
-        indent : int
-            The indentation level for display.
-
-        Returns
-        -------
-        TimeSignature
-            The TimeSignature instance itself.
-        """
-        print(" " * indent, self, sep="", file=file)
-        return self
-
-
-
-class Clef(Event):
-    """Clef is a zero-duration Event with clef information.
-
-    Parameters
-    ----------
-    parent : Optional["EventGroup"]
-        The containing object or None.
-    onset : float
-        The onset (start) time. An initial value of None might
-        be assigned when the Clef is inserted into an EventGroup.
-    clef : str
-        The clef name, one of "treble", "bass", "alto", "tenor", 
-        "percussion", "treble8vb" (Other clefs may be added later.)
-
-    Attributes
-    ----------
-    parent : Optional["EventGroup"]
-        The containing object or None.
-    _onset : float
-        The onset (start) time.
-    duration : float
-        Always zero for this subclass.
-    clef : str
-        The clef name, one of "treble", "bass", "alto", "tenor", 
-        "percussion", "treble8vb" (Other clefs may be added later.)
-    """
-    __slots__ = ["clef"]
-    clef: str
-
-    def __init__(self,
-                 parent: Optional["EventGroup"] = None,
-                 onset: float = 0.0, clef: str = "treble"):
-        super().__init__(parent, onset, 0)
-        if clef not in ["treble", "bass", "alto", "tenor",
-                      "percussion", "treble8vb"]:
-            raise ValueError(f"Invalid clef: {clef}")
-        self.clef = clef
-
-
-    def __str__(self) -> str:
-        """Short string representation
-        """
-        return f"Clef({self._event_onset()}, {self.clef})"
-
-
-    def show(self, indent: int = 0, file: Optional[TextIO] = None) -> "Clef":
-        """Display the Clef information.
-
-        Parameters
-        ----------
-        indent : int
-            The indentation level for display.
-
-        Returns
-        -------
-        Clef
-            The Clef instance itself.
-        """
-        print(" " * indent, self, sep="", file=file)
-        return self
-
 
 
 class KeySignature(Event):
@@ -1288,7 +1489,6 @@ class EventGroup(Event):
         Elements contained within this collection.
     """
     __slots__ = ["content"]
-    duration: float
     content: list[Event]
 
 
@@ -1328,7 +1528,7 @@ class EventGroup(Event):
             duration = max_offset
             if onset:
                 duration = max_offset - onset
-        self.duration = duration  # type: ignore (duration is now number)
+        self._duration = duration  # type: ignore (duration is now number)
         self.content = content
 
 
@@ -1378,114 +1578,109 @@ class EventGroup(Event):
 
 
     def _find_copied_version(self, original_note: Note,
-                             event_group: "EventGroup") -> Optional[Note]:
-        """Find the copied version of a note in event_group."""
-        for note in event_group.find_all(Note):
-            if (note.onset == original_note.onset and
-                note.pitch == original_note.pitch):
+                             exclude: Note) -> Optional[Note]:
+        """Find the copied version of a note in self.
+
+        Parameters
+        ----------
+        original_note: Note
+            The note that was copied
+        """
+        for note in self.find_all(Note, include_tied_to_notes=True):
+            note = cast(Note, note)
+            if (note != exclude and note._onset == original_note._onset and
+                note.pitch == original_note.pitch and
+                note._duration == original_note._duration):
                 return note
         return None
 
 
-    def _add_measure_children(self, result: "EventGroup", start: float,
-                              end: float) -> float:
-        """Helper method for to populate the content of result with
-        selected measures. Assumes that self is a component of a full score and
-        that result is a Sequence with no content.
-        
+    def _truncate_note_beginnings(self, notes: list[Note],
+                                  start: float) -> float:
+        """Helper method for slice to truncate an element according to the
+        specified mode. Makes a copy of the element (with no parent) and
+        applies the truncate method to the copy.  This algorithm clips the
+        beginning and ending in separate operations, which might result in
+        extra copies.
+
         Returns
         -------
         float
-            The minimum onset of the measure content added to result.
+            The minimum onset of the elements
         """
-        # Assume that whatever EventGroup(s) contain measures, they will *only*
-        # contain measures, so we can check content[0] to find the measure
-        # level. Recursively copy the structure from this level down to the
-        # measure level whether or not any measures are encountered.
-        #     Also assume any level with measures is well formed with all
-        # measures contiguous, in order, starting at zero, and with durations
-        # in compliance with time signatures.
         min_onset = float("inf")
-        if len(self.content) == 0:
-            return min_onset
-        if isinstance(self.content[0], Measure):
-            # find and copy the measures that are in the range
-            start = round(start)
-            end = round(end)
-            for i, elem in enumerate(self.content):
-                if i >= start and i < end:
-                    min_onset = min(min_onset, elem.onset)
-                    _ = elem.insert_copy_into(result)  # copy elem into result
-            # if copied content has tied notes, the links will still refer
-            # to the original notes, so we need to update the ties to
-            # refer to the copied notes in result. If a tied-to note is outside
-            # the copied content, we set the copied note's tie to None to
-            # truncate the note.
-            for note in result.find_all(Note):
-                if note.tie is not None: # replace with copied version:
-                    note.tie = self._find_copied_version(note.tie, result)
-            return min_onset
-        # we are not at the measure level, copy all content and recurse:
-        for elem in self.content:
-            if isinstance(elem, EventGroup):
-                elem_copy = elem.insert_emptycopy_into(result)
-                min_onset = min(min_onset,
-                                elem._add_measure_children(elem_copy, start,
-                                                           end))
+        for elem in notes:
+            if elem.onset < start:
+                elem._duration -= start - elem.onset
+                elem.onset = start
+            min_onset = min(min_onset, elem.onset)
         return min_onset
-    
+ 
+ 
+    def _truncate_note_endings(self, notes: list[Note], end: float) -> float:
+        max_offset = float("-inf")
+        for elem in notes:
+            if elem.offset > end:
+                elem._duration -= elem.offset - end
+            max_offset = max(max_offset, elem.offset)
+        return max_offset
 
-    def _add_slice_children(self, result: "EventGroup", start: float,
-            end: float, mode: str, truncate: str, min_duration: float) -> float:
-        """Helper method for slice to populate the content of result.
-        Assumes that self is a component of a flat score and that result
+
+    def _add_slice_children(self, source: "EventGroup", start: float,
+            end: float, mode: str, truncate: str,
+            min_duration: float) -> tuple[float, float]:
+        """Helper method for slice to populate the content of self.
+        Assumes that source is a component of a flat score and that self
         is a Sequence with no content.
         
         Returns
         -------
         float
-            The minimum onset of the content added to result.
+            The minimum onset of the content added to self.
         """
         # Begin by finding all content to be included. Since score is flat,
-        # self can only be a Score, a Part, or a Staff. So if a component is
+        # source can only be a Score, a Part, or a Staff. So if a component is
         # not a Note, we copy all children (Parts or Staffs) into content
         # and recurse to add a slice of *their* content.
         min_onset = float("inf")
-        content = self.content
+        max_offset = float("-inf")
+        content = source.content
         if len(content) == 0:
-            return min_onset
+            return min_onset, max_offset
         if not isinstance(content[0], Note):
             for elem in content:
                 if isinstance(elem, EventGroup):
-                    elem_copy = elem.insert_emptycopy_into(result)
-                    min_onset = min(min_onset,
-                                    elem._add_slice_children(elem_copy, start,
-                                            end, mode, truncate, min_duration))
-            return min_onset
+                    elem_copy = elem.insert_emptycopy_into(self)
+                    e_min, e_max = elem_copy._add_slice_children(elem, start,
+                                           end, mode, truncate, min_duration)
+                    min_onset = min(min_onset, e_min)
+                    max_offset = max(max_offset, e_max)
+            return min_onset, max_offset
         
-        assert(isinstance(self, Sequence))  # content is a list of Notes
-
-        if mode == "onsets":
-            for elem in content:
+        assert isinstance(source, EventGroup), "expecting to find content"
+        
+        for elem in content:  # content is a list of Notes
+            copied = None
+            if mode == "onsets":
                 if elem.onset >= start and elem.onset < end:
-                    _ = elem.insert_copy_into(result)  # copy elem into result
-        elif mode == "overlaps":
-            for elem in content:
+                    copied = elem.insert_copy_into(self)  # copy elem into self
+            elif mode == "overlaps":
                 if elem.onset < end and elem.offset > start:
-                    _ = elem.insert_copy_into(result)  # copy elem into result
-        elif mode == "offsets":
-            for elem in content:
+                    copied = elem.insert_copy_into(self)  # copy elem into self
+            elif mode == "offsets":
                 if elem.offset > start and elem.offset <= end:
-                    _ = elem.insert_copy_into(result)  # copy elem into result
-        elif mode == "strict":
-            for elem in content:
+                    copied = elem.insert_copy_into(self)  # copy elem into self
+            elif mode == "strict":
                 if elem.onset >= start and elem.offset <= end:
-                    _ = elem.insert_copy_into(result)  # copy elem into result
-        else:
-            raise ValueError(f"invalid mode {mode} for slice")
+                    copied = elem.insert_copy_into(self)  # copy elem into self
+            else:
+                raise ValueError(f"invalid mode {mode} for slice")
+            if copied:
+                min_onset = min(min_onset, copied.onset)
+                max_offset = max(max_offset, copied.offset)
 
         if truncate == "keep":
-            return content[0].onset  # min_onset is the onset of first element
+            return min_onset, max_offset
         if truncate in ["truncate", "beginning"]:
             # if we are truncating notes that start before start, we can save
             # some time by only looking at elements where onset < start
@@ -1494,16 +1689,25 @@ class EventGroup(Event):
                 if elem.onset > start:
                     j = i
                     break  # now j indexes the first element with onset > start
-            self._truncate_note_beginnings(content[0 : j], start)
+            min_onset = source._truncate_note_beginnings(
+                    content[0 : j], start)  # type: ignore (assume list[Note])
         if truncate in ["truncate", "dur", "duration", "end", "ending"]:
             # any note can end after end, so we have to look at all of them:
-            self._truncate_note_endings(content, end)
+            max_offset = source._truncate_note_endings(
+                             content, end)  # type: ignore (assume list[Note])
 
         # now remove any notes that are too short after truncation:
         if min_duration > 0:
-            self.content = [elem for elem in content
-                            if elem.duration >= min_duration]
-        return content[0].onset if len(content) > 0 else float("inf")
+            min_onset = float("inf")
+            max_offset = float("-inf")
+            filtered = []
+            for elem in content:
+                if elem.duration >= min_duration:
+                    filtered.append(elem)
+                    min_onset = min(min_onset, elem.onset)
+                    max_offset = max(max_offset, elem.offset)
+            source.content = filtered
+        return min_onset, max_offset
 
 
     def ismonophonic(self) -> bool:
@@ -1520,9 +1724,7 @@ class EventGroup(Event):
             True if the list of notes is monophonic, False otherwise.
         """
         prev = None
-        notes = self.list_all(Note)
-        # Sort the notes by start time
-        notes.sort(key=lambda note: note.onset)
+        notes = self.get_sorted_notes()
         # Check for overlaps
         for note in notes:
             if prev:
@@ -1538,6 +1740,16 @@ class EventGroup(Event):
         """
         Change the onset by an increment, affecting all content.
 
+        If content_only is true, preserves EventGroup times (Score, Part,
+        Staff, but *not* Chord or Measure) and shifts only the content
+        (recursively). Otherwise, shifts this container and all content by the
+        increment. Container onsets (recursively) are not allowed to become
+        negative, so the onset time is set to zero if the increment would
+        make it negative. However, even if the onset is is not shifted by
+        increment, time_shift is still applied recursively to the content,
+        and non-EventGroup events (e.g., Notes) are allowed to have negative
+        onsets, even if this may not be well-defined for all AMADS operations.
+
         Parameters
         ----------
         increment : float
@@ -1550,11 +1762,49 @@ class EventGroup(Event):
         -------
         Event
             The object. This method modifies the `EventGroup`.
+
+        Raises
+        ------
+        ValueError
+            If the EventGroup has an unknown (None) onset and
+            content_only is false.
         """
-        if not content_only:
-            self._onset += increment  # type: ignore (onset is now number)
+        # note that Chord and Measures are special cases
+        if not content_only or isinstance(self, (Chord, Measure)):
+            if self._onset is None:
+                raise ValueError(
+                        "Cannot shift time of EventGroup with unknown onset")
+            self._onset = max(0.0, self._onset + increment)
         for elem in self.content:
-            elem.time_shift(increment)
+            elem.time_shift(increment, content_only)
+        return self
+
+
+    def pitch_shift(self, semitones: float) -> "EventGroup":
+        """
+        Shift the pitch of every pitched note by a given value of semitones.
+
+        All note-heads in tied groups are updated. Unpitched notes
+        are skipped. KeySignatures and other non-Note events stay put.
+
+        For transforming pitch lists expressed as integers (MIDI numbers
+        or pitch classes), see
+        [transpose_by][amads.pitch.transformations.transpose_by].
+        Unlike that function, this method updates `Note` pitches in the
+        score in place.
+
+        Parameters
+        ----------
+        semitones : float
+            How far to shift the pitch, in semitones (1 per MIDI note).
+
+        Returns
+        -------
+        EventGroup
+            The object. This method modifies the `EventGroup`.
+        """
+        for note in self.find_all(Note, include_tied_to_notes=True):
+            cast(Note, note).pitch_shift(semitones)
         return self
 
 
@@ -1582,14 +1832,14 @@ class EventGroup(Event):
             The TimeMap object used for conversion.
         """
         onset_quarters = time_map.time_to_quarter(self.onset)
-        offset_quarters = time_map.time_to_quarter(self.onset + self.duration)
+        offset_quarters = time_map.time_to_quarter(self.offset)
         self.onset = onset_quarters
-        self.duration = offset_quarters - onset_quarters
+        self._duration = offset_quarters - onset_quarters
         for elem in self.content:
             elem._convert_to_quarters(time_map)
 
     
-    def _copy_parents(self) -> "EventGroup":
+    def _copy_parents(self, start: float, end: float) -> "EventGroup":
         """Helper method for slice to populate the ancestors of self in result.
 
         This method is called by `slice` to populate the ancestors of self in
@@ -1613,8 +1863,11 @@ class EventGroup(Event):
         elif isinstance(self, Score):  # base case: self is a Score
             return self # return copy of self
         else:  # copy parent & up; return copy of self inserted into parent copy
-            parent = cast(EventGroup, self.parent)._copy_parents()
-            return self.insert_emptycopy_into(parent)  # insert copy of self into parent copy
+            parent = cast(EventGroup, self.parent)._copy_parents(start, end)
+            parent.onset = start
+            parent.offset = end
+            # insert copy of self into parent copy:
+            return self.insert_emptycopy_into(parent)
 
 
     def insert_emptycopy_into(self, 
@@ -1658,6 +1911,9 @@ class EventGroup(Event):
         primarily for internal use when `expand_chords` is called recursively
         on score content.
 
+        If a chord has a "rolled" property, after expansion, the notes will
+        each have a "rolled" property.
+
         Parameters
         ----------
         parent : EventGroup
@@ -1672,8 +1928,11 @@ class EventGroup(Event):
         group = self.insert_emptycopy_into(parent)
         for item in self.content:
             if isinstance(item, Chord):
+                rolled = item.get("rolled", False)
                 for note in item.content:  # expand chord
                     note.insert_copy_into(group)
+                    if rolled:
+                        note.set("rolled", True)
             if isinstance(item, EventGroup):
                 item.expand_chords(group)  # recursion for deep copy/expand
             else:
@@ -1681,7 +1940,9 @@ class EventGroup(Event):
         return group
 
 
-    def find_all(self, elem_type: Type[Event]) -> Generator[Event, None, None]:
+    def find_all(self, elem_type: Type[Event],
+                 include_tied_to_notes: bool = False,
+                 ignore: list[Note] = []) -> Generator[Event, None, None]:
         """Find all instances of a specific type within the EventGroup.
 
         Assumes that objects of type `elem_type` are not nested within
@@ -1689,10 +1950,27 @@ class EventGroup(Event):
         in a depth-first enumeration is returned without looking at any
         children in its `content`).
 
+        If `elem_type` is `Note` and `include_tied_to_notes` is True, then
+        all Notes are returned. The default is to omit notes after the first
+        one in a string of tied notes. In the (rare) case of cross-staff ties
+        (which are possible to represent), `find_all` may return a tied-to
+        note that is encountered before its predecessor.
+
         Parameters
         ----------
         elem_type : Type[Event]
             The type of event to search for.
+
+        include_tied_to_notes : bool
+            Applies only when `elem_type` is Note, in which case tied groups
+            of notes are all returned when `include_tied_to_notes` is True, and
+            only the first note of the group is returned when False. Note that
+            the `duration` property returns the total tied group duration in the
+            case that a Note is tied.
+
+        ignore : list[Note]
+            Do not use this parameter. It is for the implementation to keep
+            track of forward references from tied notes.
 
         Yields
         -------
@@ -1704,14 +1982,28 @@ class EventGroup(Event):
         # returned since it is found first, and the content is not
         # searched. This makes it efficient, e.g., to search for
         # Parts in a Score without enumerating all Notes within.
+        
         for elem in self.content:
             if isinstance(elem, elem_type):
-                yield elem
+                if elem_type == Note:
+                    if include_tied_to_notes:
+                        yield elem
+                    else:  # ignore tied-to notes
+                        elem = cast(Note, elem)
+                        if elem.tie:
+                            ignore.append(elem.tie)
+                        if elem in ignore:
+                            ignore.remove(elem)  # type: ignore (elem is Note)
+                        else:
+                            yield elem
+                else:
+                    yield elem
             elif isinstance(elem, EventGroup):
-                yield from elem.find_all(elem_type)
+                yield from elem.find_all(elem_type, include_tied_to_notes,
+                                         ignore)
 
 
-    def get_sorted_notes(self, has_ties: bool = True) -> List[Note]:
+    def get_sorted_notes(self) -> List[Note]:
         """Return a list of sorted notes with merged ties.
 
         This should generally be called on Parts and Scores since
@@ -1719,13 +2011,6 @@ class EventGroup(Event):
         Notes retrieved with `find_all()` or `list_all()` are in
         time order. However, `get_sorted_notes` *also* sorts notes
         into increasing pitch (`keynum`) where note onsets are equal.
-
-        Parameters
-        ----------
-        has_ties: bool
-            If True (default), copy the score, merge the ties, and
-            return a list of these merged copies. If False, assume
-            there are no ties and return a list of original notes.
 
         Raises
         ------
@@ -1737,17 +2022,9 @@ class EventGroup(Event):
         list(Note)
             a list of sorted notes with merged ties
         """
-        if has_ties:
-            # score will have one Part, content of which is all Notes:
-            return self.flatten(collapse=True).content[0].content  # type: ignore
-        else:
-            notes : List[Note] = cast(List[Note], self.list_all(Note))
-            for note in notes:
-                if note.tie is not None:
-                    raise ValueError(
-                            "tie found by get_sorted_notes with has_ties=False")
-            notes.sort(key=lambda x: (x.onset, x.pitch))
-            return notes
+        notes : List[Note] = cast(List[Note], self.list_all(Note))
+        notes.sort(key=lambda x: (x.onset, x.pitch))
+        return notes
 
 
     def has_instanceof(self, the_class: Type[Event]) -> bool:
@@ -1800,6 +2077,7 @@ class EventGroup(Event):
         """
         notes = self.find_all(Note)
         for note in notes:
+            note = cast(Note, note)
             if note.tie:
                 return True
         return False
@@ -1821,7 +2099,10 @@ class EventGroup(Event):
 
         The `duration` is set to the maximum offset (end) time of the
         children. If the EventGroup is empty, the duration is set to 0.
-        This method modifies this `EventGroup` instance.
+        For Notes with ties, use note.onset + note._duration (without ties)
+        to get the note offset (end) time so that ties across EventGroups
+        (especially Measures) are not considered for the duration of this
+        EventGroup. This method modifies this `EventGroup` instance.
 
         Returns
         -------
@@ -1831,8 +2112,9 @@ class EventGroup(Event):
         onset = 0 if self._onset == None else self._onset
         max_offset = onset
         for elem in self.content:
-            max_offset = max(max_offset, elem.offset)
-        self.duration = max_offset - onset
+            untied_offset = elem.onset + elem._duration
+            max_offset = max(max_offset, untied_offset)
+        self._duration = max_offset - onset
 
         return self
 
@@ -1860,7 +2142,16 @@ class EventGroup(Event):
         ------
         ValueError
             If event._onset is None (it must be a number)
+
+        Caution Regarding Zero-Duration Event Order
+        -------------------------------------------
+        If you have note N with non-zero duration and, at the same
+        time, a grace note G with zero duration, the notes will be
+        ordered according to when they are inserted. So if you insert
+        N and then G, then N will be placed *before* G. See
+        io.pt_import.py, where this case is dealt with.
         """
+
         assert not event.parent
         if event._onset is None:  # must be a number
             raise ValueError(f"event's _onset attribute must be a number")
@@ -1905,18 +2196,33 @@ class EventGroup(Event):
         return result
 
 
-    def list_all(self, elem_type: Type[Event]) -> list[Event]:
+    def list_all(self, elem_type: Type[Event],
+                 include_tied_to_notes: bool = False) -> list[Event]:
         """Find all instances of a specific type within the EventGroup.
 
         Assumes that objects of type `elem_type` are not nested within
-        other objects of the same type.  See also
+        other objects of the same type.  If `elem_type` is nested, only
+        the outer-most object is returned. See also
         [find_all][amads.core.basics.EventGroup.find_all], which returns
         a generator instead of a list.
+
+        If `elem_type` is `Note` and `include_tied_to_notes` is True, then
+        all Notes are listed. The default is to omit notes after the first
+        one in a string of tied notes. In the (rare) case of cross-staff ties
+        (which are possible to represent), `find_all` may list a tied-to
+        note that is encountered before its predecessor.
 
         Parameters
         ----------
         elem_type : Type[Event]
             The type of event to search for.
+        
+        include_tied_to_notes : bool
+            Applies only when `elem_type` is Note, in which case tied groups
+            of notes are all returned when `include_tied_to_notes` is True, and
+            only the first note of the group is returned when False. Note that
+            the `duration` property returns the total tied group duration in the
+            case that a Note is tied.
 
         Returns
         -------
@@ -1924,7 +2230,7 @@ class EventGroup(Event):
             A list of all instances of the specified type found
             within the EventGroup.
         """
-        return list(self.find_all(elem_type))
+        return list(self.find_all(elem_type, include_tied_to_notes))
 
 
     def merge_tied_notes(self, parent: Optional["EventGroup"] = None,
@@ -1979,11 +2285,11 @@ class EventGroup(Event):
                         # copy note into group:
                         event_copy = event.insert_copy_into(group)
                         event.tie = tied_note  # restore original event
-                        # this is subtle: event.tied_duration (a property) will
+                        # this is subtle: event.duration (a property) will
                         # sum up durations of all the tied notes. Since
                         # event_copy is not tied, the sum of durations is
-                        # stored on that one event_copy:
-                        event_copy.duration = event.tied_duration
+                        # transferred to `_duration` of event_copy:
+                        event_copy._duration = event.duration
                     else:  # put the untied note into group
                         event.insert_copy_into(group)
             elif isinstance(event, EventGroup):
@@ -2012,7 +2318,7 @@ class EventGroup(Event):
             duration of self
         """
         self.onset = onset
-        self.duration = 0
+        self._duration = 0
         for elem in self.content:
             elem.onset = onset
             if isinstance(elem, EventGroup):   # either Sequence or Concurrence
@@ -2020,44 +2326,47 @@ class EventGroup(Event):
             if sequential:
                 onset += elem.duration
             else:
-                self.duration = max(self.duration, elem.duration)
+                self._duration = max(self.duration, elem.duration)
         if sequential:
-            self.duration = onset - self.onset
-        return self.duration
+            self._duration = onset - self.onset
+        return self._duration
 
 
-    def _quantize(self, divisions: int) -> "EventGroup":
+    def _quantize(self, divisions: int, dur_divisions : int,
+                  ignore: List["Note"]) -> "EventGroup":
         """"Since `_quantize` is called recursively on children, this method is
         needed to redirect `EventGroup._quantize` to `quantize`
         """
-        return self.quantize(divisions)
+        return self.quantize(divisions, dur_divisions, ignore)
 
 
-    def quantize(self, divisions: int) -> "EventGroup":
+
+    def quantize(self, divisions: int, dur_divisions : Optional[int] = None,
+                 ignore: Optional[List["Note"]] = None) -> "EventGroup":
         """Align onsets and durations to a rhythmic grid.
 
         Assumes time units are quarters. (See [Score.convert_to_quarters](
                 basics.md#amads.core.basics.Score.convert_to_quarters).)
 
-        Modify all times and durations to a multiple of divisions
-        per quarter note, e.g., 4 for sixteenth notes. Onsets and offsets
+        Modify all times and durations to a multiple of divisions per
+        quarter note, e.g., 4 for sixteenth notes. Onsets and offsets
         are moved to the nearest quantized time. Any resulting duration
         change is less than one quantum, but not necessarily less than
         0.5 quantum, since the onset and offset can round in opposite
-        directions by up to 0.5 quantum each. Any non-zero duration that would
-        quantize to zero duration gets a duration of one quantum since
-        zero duration is almost certainly going to cause notation and
-        visualization problems.
+        directions by up to 0.5 quantum each. Any non-zero duration that
+        would quantize to zero duration gets a duration of one duration
+        quantum since zero duration is almost certainly going to cause
+        notation and visualization problems.
         
         Special cases for zero duration:
 
         1. If the original duration is zero as in metadata or possibly
                grace notes, we preserve that.
-        2. If a tied note duration quantizes to zero, we remove the
-               tied note entirely provided some other note in the tied
-               sequence has non-zero duration. If all tied notes quantize
-               to zero, we keep the first one and set its duration to
-               one quantum.
+        2. Tied notes are treated as one: The onset and duration of the
+               tied chain is quantized. This may result in the removal of
+               the first and or last notes of the chain.
+        3. As stated above, notes or tied chains that would quantize
+               down to zero receive a duration of one duration quantum.
 
         This method modifies this EventGroup and all its content in place.
 
@@ -2077,20 +2386,35 @@ class EventGroup(Event):
             The number of divisions per quarter note, e.g., 4 for
             sixteenths, to control quantization.
 
+        dur_divisions : int
+            The number of divisions per quarter note, e.g., 4 for
+            sixteenths, to control quantization of durations. Defaults
+            to `divisions`.
+
+        ignore: Optional[List["Note"]] = None
+            The list of tied-to notes to ignore during quantization because
+            they have already been quantized. Do not provide this parameter;
+            it is for internal implementation only.
+
         Returns
         -------
         EventGroup
             The EventGroup instance (self) with (modified in place) 
             quantized times.
         """
+        if dur_divisions is None:
+            dur_divisions = divisions
 
-        super()._quantize(divisions)
+        if ignore is None:
+            ignore = []
+
+        super()._quantize(divisions, dur_divisions, ignore)
         # iterating through content is tricky because we may delete a
         # Note, shifting the content:
         i = 0
         while i < len(self.content):
             event = self.content[i]
-            event._quantize(divisions)
+            event._quantize(divisions, dur_divisions, ignore)
             if event == self.content[i]:
                 i += 1
             # otherwise, we deleted event so the next event to
@@ -2177,6 +2501,268 @@ class EventGroup(Event):
         for elem in self.content:
             elem.show(indent + 4, file=file)  # type: ignore (show exists)
         return self
+
+
+    def _add_measure_children(self, source: "EventGroup", start: float,
+                              end: float, start_time: float,
+                              end_time: float) -> tuple[float, float]:
+        """Helper method for to populate the content with
+        selected measures. Assumes that self is a component of a full score and
+        that this Staff (self) has no content yet.
+
+        Since only measures within start and end are copied, the copied
+        measures and other content all have onsets and offsets within
+        copy range and do not need to be adjusted.
+
+        Assumes that notes crossing measure boundaries are tied and that
+        ties to notes outside the copied measures should be broken, truncating
+        the copied note to the measure boundary.
+        
+        Returns
+        -------
+        tuple[float, float]
+            The minimum onset and maximum offset of the content added to self.
+        """
+        # Assume that whatever EventGroup(s) contain measures, they will *only*
+        # contain measures, so we can check content[0] to find the measure
+        # level. Recursively copy the structure from this level down to the
+        # measure level whether or not any measures are encountered.
+        #     Also assume any level with measures is well formed with all
+        # measures contiguous, in order, starting at zero, and with durations
+        # in compliance with time signatures.
+        min_onset = float("inf")
+        max_offset = float("-inf")
+        if len(source.content) == 0:
+            return min_onset, max_offset
+        if isinstance(source.content[0], Measure):
+            # find and copy the measures that are in the range
+            start = round(start)
+            end = round(end)
+            for i, elem in enumerate(source.content):
+                assert isinstance(elem, Measure), \
+                       "expected Measures at this level"
+                if i >= start and i < end:
+                    min_onset = min(min_onset, elem.onset)
+                    max_offset = max(max_offset, elem.offset)
+                    _ = elem.insert_copy_into(self)  # copy elem into self
+            # if copied content has tied notes, the links will still refer
+            # to the original notes, so we need to update the ties to
+            # refer to the copied notes in self. If a tied-to note is outside
+            # the copied content, we set the copied note's tie to None to
+            # truncate the note.
+            for note in self.find_all(Note):
+                note = cast(Note, note)
+                if note.tie is not None: # note is copied, but it still
+                    # references the original note. So pass original note
+                    # to find_copied_version and update note.tie. There is
+                    # a (theoretical?) possibility of two identical and tied 
+                    # grace notes with the same pitch and (zero) duration,
+                    # so we exclude note from the search for the copied
+                    # note to avoid creating a tie from note to itself.
+                    note.tie = self._find_copied_version(
+                            note.tie, note)  # type: ignore (note is Note)
+            return min_onset, max_offset
+        # we are not at the measure level, copy all content and recurse:
+        for elem in source.content:
+            if isinstance(elem, EventGroup):
+                elem_copy = elem.insert_emptycopy_into(self)
+                elem_copy.onset = max(elem_copy.onset, start_time)
+                elem_copy.offset = min(elem_copy.offset, end_time)
+                e_min, e_max = elem_copy._add_measure_children(elem, start,
+                                                 end, start_time, end_time)
+                min_onset = min(min_onset, e_min)
+                max_offset = max(max_offset, e_max)
+        return min_onset, max_offset
+
+    
+    def measure_times(self, n: int) -> tuple[float, float]:
+        """Return the start and end times of measure n.
+
+        Parameters
+        ----------
+        n : int
+            The 0-based measure number.
+
+        Returns
+        -------
+        tuple(float, float)
+            A tuple containing the start and end times of measure n.
+            Measure 0 is the first measure.  Units are the same as the
+            score's time units.
+
+        Raises
+        ------
+        ValueError
+            If there is no measure with number n.
+        """
+        # Algorithm: For each Staff, linear search for nth Measure, returning
+        # the onset and offset of the first one found.
+        for staff in self.find_all(Staff):
+            staff = cast(Staff, staff)
+            for i, measure in enumerate(staff.find_all(Measure)):
+                if i == n:
+                    return (measure.onset, measure.offset)
+        raise ValueError(f"measure {n} not found")
+
+
+    def slice(self, start: float, end: float, units: str = "quarters",
+              mode: str = "onsets", truncate: str = "keep", shift: bool = False,
+              min_duration: float = 0.05) -> "EventGroup":
+        """
+        Create a new Score containing the content between start and end.
+
+        Typically, this method is called on a Score to create a new Score,
+        but it works on any Sequence as long as the sequence is part of a Score.
+
+        If self has Measures, units must be "measures" or "bars", the start and
+        end parameters are interpreted as 0-based measure numbers, and the
+        result will therefore contain whole measures. It is assumed that notes
+        are tied across measure boundaries. The result will contain only the
+        parts of tied notes that are within the specified measures, excluding
+<        measure numbered by `end`.
+
+        For any units besides "measures" or "bars", the score must be flat.
+        Notes that extend beyond the start or end time are included in the
+        result unless the `truncate` parameter specifies otherwise.
+         
+        In principle, there is no reason to require a flat score for slicing by
+        time, but there are many difficult edge cases to consider such as ties
+        from within one chord to a note in another measure. Therefore, to slice
+        by time or quarter, you must have a flattened score. Conversely, to
+        slice a full score, you must slice by measure so that the result gives
+        you whole measures, which are encoded into the full Score structure.
+
+        The entire result can be shifted to start at time 0 by setting the
+        `shift` parameter to True.  Unless `truncate` is "truncate" or
+        "beginning", the result can include events that start before the start
+        time, in which case shifting will only shift the earliest onset to 0,
+        which means the shift amount depends upon the content. (Negative onsets
+        are currently not allowed.)
+
+        The resulting Score, Part, and other content will have onset and offset
+        times matching start and end, even if some content starts earlier or
+        ends later.
+
+        Parameters
+        ----------
+        start : float
+            The start time of the slice, inclusive. If units is "measures" or
+            "bars", start is a 0-based measure number of the first measure.
+        end : float
+            The end time of the slice, exclusive. For measures, end is the
+            0-based measure number of the last measure plus one, so the last
+            measure is end - 1.
+        units : str
+            The time units for start and end. Valid values are "quarters", "s",
+            "sec", "seconds", "measures", or "bars".
+        shift: bool
+            If true, shift the content in the result so that the result starts
+            time 0.0. If false (default), the content in the result retains
+            the same time values as in the original Score.
+        mode : Optional[str]
+            The slicing mode, ignored if units is "measures" or "bars".
+            Valid values are:
+
+            - `"onsets"` - include events that start within bounds (default)
+            - `"overlaps"` - include events that overlap (either onset or
+                offset) is within the bounds. An event ending is considered
+                to overlap if its offset is greater than start.
+            - `"offsets"` - include events that end within the bounds
+            - `"strict"` - include only events that start at or after start
+                and end at or before end. (End times that are exactly equal
+                to end are considered to be within bounds, so this is
+                inclusive of end time.)
+
+        truncate: Optional[str]
+            How to handle events that partially overlap the bounds,
+            ignored if units is "measures" or "bars". Valid values are:
+
+            - `"truncate"` - truncate (clip) events that partially overlap
+                the bounds. If the event onset is before start, the onset
+                is increased to start (adjusting duration to maintain the
+                offset time). Also, if the event offset is after end, the
+                duration is decreased so that the offset time is end.
+            - `"keep"` - no modification/truncation (default). Note that
+                with the default mode="onsets", no event onsets will be
+                earlier than start, but offsets may extend beyond end.
+            - `"end"` or "ending" or "dur" or "duration" - truncate (clip)
+                events that extend beyond end so that all offsets <= end.
+            - `"beginning"` - events with onsets before start are moved to
+                make their onsets equal to start, and their duration is
+                adjusted to maintain the original offset.
+
+        min_duration: Optional[float]
+            Events with duration less than min_duration (after any truncation
+            is applied) are removed.  Ignored if units is "measures" or "bars".
+            If None or 0.0, no events are removed. The default is 0.05,
+            independent of time units. Be careful with gracenotes that, when
+            read from MusicXML, have zero duration.
+
+        Returns
+        -------
+        Score
+            A new Score instance containing the content between start and end.
+
+        Raises
+        ------
+        ValueError
+            If the Sequence is not part of a Score, or if invalid values are
+            provided for the parameters.
+        """
+        score = self.score
+        if score is None:
+            raise ValueError("slice can only be called on a Sequence that is "
+                             "part of a Score")
+        if score.is_flat():
+            if units in ("measures", "bars"):
+                raise ValueError(f"units cannot be {units} for slicing a "
+                                 "flat score")
+        else:
+            if units not in ("measures", "bars"):
+                raise ValueError(f"units must be measures or bars for slicing "
+                    "a score with Measures (or flatten the score before "
+                    "slicing)")
+
+        if units in ("quarters", "measures", "bars"):
+            score.convert_to_quarters()
+        elif units in ("s", "sec", "seconds"):
+            score.convert_to_seconds()
+        else:
+            raise ValueError('units must be "quarters", "measures, "'
+                             '"bars", "s", "sec", or "seconds"')
+        
+        # Find start time and end time for slice. It may not be (start, end)
+        # if units is measures or bars.
+        if units in ("measures", "bars"):
+            (start_time, end_time) = self.measure_times(int(start))
+            if end != start:
+                (_, end_time) = self.measure_times(int(end) - 1)
+        else:
+            start_time = start
+            end_time = end
+
+        # construct the parts of the tree above self and make an empty copy
+        # of self to add the slice content.
+        result = (score.emptycopy() if isinstance(self, Score)
+                  else self._copy_parents(start_time, end_time))
+        result.onset = start_time  # result is an empty copy of self. Set the
+        result.offset = end_time   # onset and offset to the slice bounds.
+        if units in ("measures", "bars"):
+            c_min, c_max = result._add_measure_children(self, start, end,
+                                                        start_time, end_time)
+            if c_min < start_time or c_max > end_time:
+                raise ValueError("unexpectedly found content outside the "
+                                 "measure slice bounds")
+            min_time = c_min
+            max_time = c_max
+        else:   
+            min_time, max_time = result._add_slice_children(self, start_time,
+                                      end_time, mode, truncate, min_duration)
+        result = cast(Score, result)
+        result._trim_map_and_signatures(min_time, max_time)
+        if shift and min_time != float("inf") and min_time > 0:
+            result.time_shift(-min_time)
+        return result
 
 
 
@@ -2303,146 +2889,7 @@ class Sequence(EventGroup):
         return super().pack(onset, sequential)
     
 
-    def _truncate_note_beginnings(self, notes: list[Note],
-                                  start: float) -> None:
-        """Helper method for slice to truncate an element according to the
-        specified mode. Makes a copy of the element (with no parent) and
-        applies the truncate method to the copy.  This algorithm clips the
-        beginning and ending in separate operations, which might result in
-        extra copies. If very short tied notes are created, they are removed.
-        """
-        for elem in notes:
-            if elem.onset < start:
-                elem.duration -= start - elem.onset
-                elem.onset = start
  
- 
-    def _truncate_note_endings(self, notes: list[Note], end: float) -> None:
-        for elem in notes:
-            if elem.offset > end:
-                elem.duration -= elem.offset - end
-
-
-
-    def slice(self, start: float, end: float, units: str = "quarters",
-              mode: str = "onsets", truncate: str = "keep", shift: bool = False,
-              min_duration: float = 0.05) -> "Score":
-        """
-        Create a new Score containing the content between start and end.
-
-        Typically, this method is called on a Score to create a new Score,
-        but it works on any Sequence as long as the sequence is part of a Score.
-
-        If self has Measures, units must be "measures" or "bars", the start and
-        end parameters are interpreted as 0-based measure numbers, and the
-        result will therefore contain whole measures. It is assumed that notes
-        are tied across measure boundaries. The result will contain only the
-        parts of tied notes that are within the specified measures.
-
-        For any units besides "measures" or "bars", the score must be flat.
-        Notes that extend beyond the start or end time are included in the
-        result unless the `truncate` parameter specifies otherwise.
-         
-        In principle, there is no reason to require a flat score for slicing by
-        time, but there are many difficult edge cases to consider such as ties
-        from within one chord to a note in another measure.
-
-        The entire result can be shifted to start at time 0 by setting the
-        `shift` parameter to True.  Unless `truncate` is "truncate" or
-        "beginning", the result can include events that start before the start
-        time, in which case shifting will only shift the earliest onset to 0,
-        which means the shift amount depends upon the content.
-
-        Parameters
-        ----------
-        start : float
-            The start time of the slice, inclusive. If units is "measures" or
-            "bars", start is a 0-based measure number of the first measure.
-        end : float
-            The end time of the slice, exclusive. For measures, end is the
-            0-based measure number of the last measure plus one, so the last
-            measure is end - 1.
-        units : str
-            The time units for start and end. Valid values are "quarters", "s",
-            "sec", "seconds", "measures", or "bars".
-        shift: bool
-            If true, shift the content in the result so that the result starts
-            time 0.0. If false (default), the content in the result retains
-            the same time values as in the original Score.
-        mode : Optional[str]
-            The slicing mode, ignored if units is "measures" or "bars".
-            Valid values are:
-                - "onsets" - include events that start within bounds (default)
-                - "overlaps" - include events that overlap (either onset or
-                               offset) is within the bounds. An event ending
-                               is considered to overlap if its offset is
-                               greater than start.
-                - "offsets" - include events that end within the bounds
-                - "strict" - include only events that start at or after start
-                             and end at or before end. (End times that are
-                             exactly equal to end are considered to be within
-                             bounds, so this is inclusive of end time.)
-        truncate: Optional[str]
-            How to handle events that partially overlap the bounds,
-            ignored if units is "measures" or "bars". Valid values are:
-                - "truncate" - truncate events that partially overlap the bounds
-                - "keep" - no modification/truncation (default)
-                - "end" or "ending" or "dur" or "duration" - truncate events
-                                that extend beyond end
-                - "beginning" - events that start before start are shortened
-                                by changing the onset to start and changing
-                                the duration to maintain the original offset.
-        min_duration: Optional[float]
-            Events with duration less than min_duration (after any truncation
-            is applied) are removed.  Ignored if units is "measures" or "bars".
-            If None or 0.0, no events are removed. The default is 0.05,
-            independent of time units.
-
-        Returns
-        -------
-        Score
-            A new Score instance containing the content between start and end.
-
-        Raises
-        ------
-        ValueError
-            If the Sequence is not part of a Score, or if invalid values are
-            provided for the parameters.
-        """
-        score = self.score
-        if score is None:
-            raise ValueError("slice can only be called on a Sequence that is "
-                             "part of a Score")
-        if score.is_flat():
-            if units in ("measures", "bars"):
-                raise ValueError(f"units cannot be {units} for slicing a "
-                                 "flat score")
-        else:
-            if units not in ("measures", "bars"):
-                raise ValueError(f"units must be measures or bars for slicing "
-                    "a score with Measures (or flatten the score before "
-                    "slicing)")
-
-        # construct the parts of the tree above self and make an empty copy
-        # of self to add the slice content.
-        result = self._copy_parents()
-        score = result.score()
-        if score.units_are_seconds() and units in ("quarters", "measures",
-                                                   "bars"):
-            score.convert_to_quarters()
-        elif score.units_are_quarters() and units in ("s", "sec", "seconds"):
-            score.convert_to_seconds()
-        if units in ("measures", "bars"):
-            min_time = _add_measure_children(self, result, start, end)
-        else:
-            min_time = _add_slice_children(self, result, start, end, mode=mode,
-                                  truncate=truncate, min_duration=min_duration)
-        if shift and min_time != float("inf") and min_time > 0:
-            result.shift(-min_time)
-        return result
-
-
-
 class Concurrence(EventGroup):
     """Concurrence (abstract class) represents a group of simultaneous children.
 
@@ -2512,6 +2959,9 @@ class Chord(Concurrence):
     use a Concurrence with Note objects as elements. Each Note.tie can
     be None (no tie) or tie to a Note in another Chord or Measure.
 
+    Rolled chord annotations are encoded as the "rolled" property of the
+    Chord, and accessible as `chord.get("rolled", False)`.
+
     Parameters
     ----------
     *args : Event
@@ -2552,6 +3002,13 @@ class Chord(Concurrence):
         super().__init__(parent, onset, duration, list(args))
 
 
+    def __str__(self) -> str:
+        """Short string representation
+        """
+        rstr = ", rolled" if self.get("rolled", False) else ""
+        return f"Chord({self._event_times()}{rstr})"
+
+
     def _is_well_formed(self):
         """Test if Chord conforms to strict hierarchy of Chord-Note
         """
@@ -2569,6 +3026,8 @@ class Measure(Sequence):
 
     A Measure can contain many object types including Note, Rest, Chord,
     and (in theory) custom Events. Measures are elements of a Staff.
+
+    The duration of a measure may differ from the prevailing time signature.
 
     See <a href="#constructor-details">Constructor Details</a>.
 
@@ -2640,14 +3099,14 @@ class Measure(Sequence):
         return True
 
 
-    def time_signature(self) -> TimeSignature:
+    def time_signature(self) -> Optional[TimeSignature]:
         """Retrieve the time signature that applies to this measure.
 
         Returns
         -------
-        TimeSignature
+        Optional[TimeSignature]
             The time signature from the score corresponding to the
-            time of this measure.
+            time of this measure, or None if not found.
 
         Raises
         ------
@@ -2658,7 +3117,13 @@ class Measure(Sequence):
         if score is None:
             raise ValueError("Measure has no Score")
         else:  # find time sig at onset + a little to avoid rounding error:
-            return score._find_time_signature(self.onset + 0.001)
+            q = self.onset
+            if self.score.units_are_seconds:  # type: ignore (score is not None)
+                q = self.score.time_map.time_to_quarter(  # type: ignore 
+                                 self.onset)              #  (score is not None)
+            # use a small offset in case there is a time signature change
+            # near the measure boundary, but a little bit late due to rounding:
+            return score._find_time_signature(q + 0.002)
 
 
 
@@ -2721,7 +3186,7 @@ class Score(Concurrence):
         super().__init__(None, onset, duration, list(args))  # parent is None
         self.time_map = time_map if time_map else TimeMap()
         self.time_signatures = (
-                time_signatures if time_signatures else [TimeSignature(0)])
+                time_signatures if time_signatures else [TimeSignature()])
         self._units_are_seconds = False
 
 
@@ -2771,11 +3236,11 @@ class Score(Concurrence):
         --------
         Create a simple C major scale with default timing (sequential quarter notes):
 
-        >>> score = Score.from_melody([60, 62, 64, 65, 67, 69, 71, 72])  # all quarter notes
+        >>> score = Score.from_melody([60, 62, 64, 65, 67, 69, 71, 72])
         >>> notes = score.content[0].content
         >>> len(notes)  # number of notes in first part
         8
-        >>> notes[0].key_num
+        >>> notes[0].midi_num
         60
         >>> score.duration  # last note ends at t=8
         8.0
@@ -2917,7 +3382,7 @@ class Score(Concurrence):
             The time signature to append.
         """
         # Remove any existing time signature at the same time
-        if isclose(self.time_signatures[-1].time, time_signature.time,
+        if isclose(self.time_signatures[-1].quarters, time_signature.quarters,
                    abs_tol=0.003):
             self.time_signatures.pop()
         self.time_signatures.append(time_signature)
@@ -2960,8 +3425,9 @@ class Score(Concurrence):
         """
         if self.units_are_seconds:
             return
-        for ts in self.time_signatures:
-            ts.time = self.time_map.quarter_to_time(ts.time)
+        # time_signatures are always in units of quarters
+        # for ts in self.time_signatures:
+        #     ts.quarters = self.time_map.quarter_to_time(ts.quarters)
         super()._convert_to_seconds(self.time_map)
         self._units_are_seconds = True   # set the flag
 
@@ -2973,8 +3439,9 @@ class Score(Concurrence):
         """
         if not self.units_are_seconds:
             return
-        for ts in self.time_signatures:
-            ts.time = self.time_map.time_to_quarter(ts.time)
+        # time_signatures are always in units of quarters
+        # for ts in self.time_signatures:
+        #     ts.quarters = self.time_map.time_to_quarter(ts.quarters)
         super()._convert_to_quarters(self.time_map)
         self._units_are_seconds = False   # clear the flag
 
@@ -2993,15 +3460,20 @@ class Score(Concurrence):
         the cost of flattening *all* Parts with `flatten()`.
 
         If you are calling this method to extract notes separately for each
-        Staff, it may do extra work. It might save some computation by
-        performing a one-time
+        Staff, it may do extra work. You can call `find_all(Note)` or
+        `list_all(Note)` to get the notes from any Staff, ignoring tied-to
+        notes, and the duration property of each note includes the duration
+        of any tied sequence following that note.
+
+        Another possibility, if you really want multiple flat scores with
+        selected staffs or parts, is to save some computation by performing
+        a one-time
 
             score = score.merge_tied_notes()
 
-        and calling this method with the parameter has_ties=False. 
-        If has_ties is False, it is assumed without checking that
-        each part.has_ties() is False, allowing this method to skip
-        calls to part.merge_tied_notes() for each selected part.
+        and then call `collapse_parts` with the parameter `has_ties=False`.
+        This pays an up-front cost of merging tied notes, but saves the cost of
+        merging tied notes multiple times as each part or staff is extracted.
 
         Parameters
         ----------
@@ -3102,24 +3574,24 @@ class Score(Concurrence):
 
     
 
-    def _find_time_signature(self, when : float) -> TimeSignature:
+    def _find_time_signature(self, when: float) -> Optional[TimeSignature]:
         """Look up TimeSignature in effect at time `when`
 
         Parameters
         ----------
         when : float
-            The time to look up the time signature for. Be careful
+            The time in quarters to look up the time signature for. Be careful
             about rounding errors at time signature change times.
 
         Returns
         -------
-        TimeSignature
-            The time signature in effect at time `when`.
+        Optional[TimeSignature]
+            The time signature in effect at time `when`, or None if not found.
         """
         for ts in reversed(self.time_signatures):
-            if ts.time <= when:
+            if ts.quarters <= when:
                 return ts
-        assert False, "No time signature found"
+        return None
 
     
     def flatten(self, collapse=False):
@@ -3164,6 +3636,12 @@ class Score(Concurrence):
             notes : list[Note] = score.list_all(Note)  # type: ignore
             score.content = [new_part]  # remove all other parts and events
             for note in notes:
+                # preserve "rolled" property of chord when removing notes from
+                # chords:
+                if isinstance(note.parent, Chord):
+                    rolled = note.parent.get("rolled", False)
+                    if rolled:
+                        note.set("rolled", True)
                 note.parent = new_part
             # notes with equal onset times are sorted in pitch from high to low
             notes.sort(key=lambda x: (x.onset, x.pitch))
@@ -3173,7 +3651,7 @@ class Score(Concurrence):
             # set the Part duration so it ends at the max offset of all Parts:
             offset = max((part.offset for part in self.find_all(Part)),
                          default=0)
-            new_part.duration = offset - score.onset
+            new_part._duration = offset - score.onset
 
         else:  # flatten each part separately
             for part in score.find_all(Part):
@@ -3231,10 +3709,10 @@ class Score(Concurrence):
 
         # Set the score duration to the end of the last note
         if len(onsets) > 0:
-            score.duration = float(max(onset + duration for onset, duration
+            score._duration = float(max(onset + duration for onset, duration
                                                    in zip(onsets, durations)))
         else:
-            score.duration = 0.0
+            score._duration = 0.0
 
         return score
 
@@ -3372,7 +3850,7 @@ class Score(Concurrence):
                 dur = max(dur, part.pack(onset))
             else:
                 dur = max(dur, part.duration)
-        self.duration = dur
+        self._duration = dur
         return dur
     
 
@@ -3468,6 +3946,154 @@ class Score(Concurrence):
             elem.show(indent + 4, file=file)  # type: ignore
             # type ignore because (all Events have show())
         return self
+
+
+    def time_shift(self, increment: float,
+                   content_only: bool = False) -> "Score":
+        """
+        Change the onset by an increment, affecting all content.
+
+        This is tricky for scores because they have a time_map (tempo
+        specification). If units_are_quarters, time_shift means insert
+        initial quarters at the initial tempo, and shift all tempo
+        changes by increment quarters. If increment is negative, it is
+        assumed that all Events are at or after -increment, so they will
+        shifted to positive times. Quarters are simply removed from the
+        beginning, shifting all time signatures and tempo changes by
+        increment quarters.
+
+        If units_are_seconds, we insert increment seconds at the initial
+        tempo (positive increment), or we remove the first -increment
+        seconds (negative increment) but converting increment to quarters
+        and converting this Score to units_are_quarters.
+
+        If content_only is true, the time_map and time_signatures are
+        left in place along with the placement of EventGroups including
+        this Score, Parts, Staffs, Measures, and even Chords, but their
+        Event content (Notes, Rests, KeySignatures, Clefs) are shifted.
+        This probably only makes sense for flattened scores without
+        Measures and Chords since Events could be shifted outside of
+        their container boundaries.
+
+        Parameters
+        ----------
+        increment : float
+            The time increment (in quarters or seconds).
+        content_only: bool
+            If true, preserves this container's time and shifts only
+            the content.
+
+        Returns
+        -------
+        Score
+            The object. This method modifies the `Score`.
+        """
+        original_units_are_seconds = self.units_are_seconds
+        if original_units_are_seconds:
+            if increment >= 0:
+                increment = self.time_map.time_to_quarter(increment)
+            else:
+                increment = -self.time_map.time_to_quarter(-increment)
+            self.convert_to_quarters()
+        self._timesignatures_shift(increment)
+        self.time_map._time_shift(increment)
+        super().time_shift(increment, content_only)
+        if original_units_are_seconds:
+            self.convert_to_seconds()
+        return self
+
+
+    def time_stretch(self, factor: float) -> "Score":
+        """
+        Scale all timing by a factor, affecting all content.
+
+        Stretching works by changing tempos, so the times in
+        quarters are not changed.
+
+        Parameters
+        ----------
+        factor : float
+            The scaling factor for timing.
+
+        Returns
+        -------
+        Score
+            The object. This method modifies the `Score`. The units are
+            not changed.
+        """
+        original_units_are_seconds = self.units_are_seconds
+        if original_units_are_seconds:
+            self.convert_to_quarters()
+        self.time_map.time_stretch(factor)
+        if original_units_are_seconds:
+            self.convert_to_seconds()
+        return self
+
+
+    def _timesignatures_shift(self, quarters: float) -> None:
+        """shift the time of time signatures.
+
+        When shifting forward, the first time signature is left
+        in place. This occurs when importing a score with an
+        incomplete first measure that must be padded on the left.
+
+        When shifting backward, all sime signatures are shifted.
+        """
+        # Algorithm: While shifting time signatures, remember the
+        # last one that got shifted to zero. If there are more than
+        # one time signature at time zero, remove the first ones.
+        last_at_zero = -1  # detect if multiple time sigs are at 0
+        for i, ts in enumerate(self.time_signatures):
+            if i > 0 or quarters < 0:  # skip 0th ts if quarters > 0
+                ts.quarters += quarters
+                if ts.quarters <= 0:
+                    ts.quarters = 0
+                    last_at_zero = i  # ith ts is at time zero
+        # if multiple
+        if last_at_zero > 0:
+            self.time_signatures = self.time_signatures[last_at_zero : ]
+
+
+    def _trim_map_and_signatures(self, start: float, end: float) -> None:
+        """Trim time map and time signatures to cover range start to end.
+
+        This is a helper function for the EventGroup.slice method. It modifies
+        the Score in place.
+
+        Parameters
+        ----------
+        start : float
+            The start time of the range to trim.
+        end : float
+            The end time of the range to trim.
+        """
+        if self.units_are_quarters:
+            start_sec = self.time_map.quarter_to_time(start)
+            end_sec = self.time_map.quarter_to_time(end)
+            start_quarter = start
+            end_quarter = end
+        else:
+            start_sec = start
+            end_sec = end
+            start_quarter = self.time_map.time_to_quarter(start)
+            end_quarter = self.time_map.time_to_quarter(end)
+        self.time_map.trim(start_sec, end_sec)
+
+        # trim time signatures to range
+        self.time_signatures = [ts for ts in self.time_signatures
+                                if ts.quarters < end_quarter and 
+                                   ts.quarters >= start_quarter]
+        if (len(self.time_signatures) == 0 or
+            (self.time_signatures[0].quarters > start_quarter + 0.001)):
+            start_ts = self._find_time_signature(start_quarter)
+            if not start_ts:  # since we have a time signature at some point,
+                # we need to have a time signature throughout, so we create a
+                # default 4/4 time signature at start_quarter
+                start_ts = TimeSignature(start_quarter, 4, 4)
+            else:  # move the time_signature in effect to start_quarter
+                start_ts = TimeSignature(start_quarter, start_ts.upper,
+                                         start_ts.lower)
+            self.time_signatures.insert(0, start_ts)
     
 
 class Part(EventGroup):
@@ -3621,6 +4247,12 @@ class Part(EventGroup):
         notes : List[Note] \
               = part.list_all(Note)  # type: ignore (Notes < Events)
         for note in notes:
+            # preserve "rolled" property of chord when removing notes from
+            # chords:
+            if isinstance(note.parent, Chord):
+                rolled = note.parent.get("rolled", False)
+                if rolled:
+                    note.set("rolled", True)
             note.parent = part
         notes.sort(key=lambda x: (x.onset, x.pitch))
         part.content = notes  # type: ignore (List[Note] < List[Event])
@@ -3724,8 +4356,8 @@ class Part(EventGroup):
         List[Note]
             The sorted list of Notes with calculated IOIs and IOI-ratios.
         """
-        # this will raise an exception if there are ties:
-        notes : List[Note] = self.get_sorted_notes(has_ties=False)
+        # need to sort in case the Part has Staffs
+        notes : List[Note] = self.get_sorted_notes()
         do_ioi = "ioi" in what or "ioi_ratio" in what
         do_interval = "interval" in what
         do_ioi_ratio = "ioi_ratio" in what
@@ -3741,24 +4373,22 @@ class Part(EventGroup):
                 notes[0].set("ioi_ratio", None)
             if do_interval:
                 notes[0].set("interval", None)
-    
+
+        ioi = 0.0
+        ioi_ratio = None
         prev_ioi : Optional[float] = None
         prev_note : Note = notes[0]
         for note in notes[1 : ]:
-            if do_ioi:
+            if note.onset != prev_note.onset:  # repeat values from previous
                 ioi = note.onset - prev_note.onset
-                if ioi <= 0:
-                    raise ValueError(
-                            "Part is not monophonic; cannot compute IOIs")
+                ioi_ratio = None if prev_ioi is None else ioi / prev_ioi 
+                prev_ioi = ioi
+            if do_ioi:                     # note that is simultaneous
                 note.set("ioi", ioi)
             if do_ioi_ratio:
-                if prev_ioi is None:
-                    note.set("ioi_ratio", None)
-                else:  # ignore typing because ioi is bound earlier:
-                    note.set("ioi_ratio", ioi / prev_ioi)  # type: ignore
-                prev_ioi = ioi  # type: ignore (ioi is bound if do_ioi) 
+                note.set("ioi_ratio", ioi_ratio)
             if do_interval:
-                note.set("interval", note.key_num - prev_note.key_num)
+                note.set("interval", note.midi_num - prev_note.midi_num)
             prev_note = note
         return notes
 
@@ -3871,3 +4501,12 @@ class Staff(Sequence):
                 new_content.append(measure)
         self.content = new_content
         return self
+
+# This is at the bottom to avoid circular imports - very confusing and fragile.
+# Maybe given Python limitations, we should put ALL these classes Note, Score, etc.,
+# into separate files and consolidate them with a virtual module `basics`.
+# hide file organization from users and mkdocs:
+# note that for mkdocs, this must go here and not in __init__.py
+from amads.core.clef import Clef
+
+Clef.__module__ = "amads.core.basics"
