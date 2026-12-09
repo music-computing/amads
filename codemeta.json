@@ -1,97 +1,100 @@
 {
-    "@context": "https://w3id.org/codemeta/3.0",
-    "applicationCategory": "SoftwareSourceCode,SoftwareApplication",
-    "author": [
-        {
-            "@id": "https://github.com/music-computing",
-            "@type": "Organization"
-        },
-        {
-            "affiliation": {
-                "name": "King's College London",
-                "@type": "Organization"
-            },
-            "email": "mark.gotham@kcl.ac.uk",
-            "familyName": "Gotham",
-            "givenName": "Mark",
-            "@id": "https://orcid.org/0000-0003-0722-3074",
-            "@type": "Person"
-        },
-        {
-            "affiliation": {
-                "name": "Carnegie Mellon University",
-                "@type": "Organization"
-            },
-            "email": "rbd@cs.cmu.edu",
-            "familyName": "Dannenberg",
-            "givenName": "Roger",
-            "@type": "Person"
-        },
-        {
-            "affiliation": {
-                "name": "Cambridge University",
-                "@type": "Organization"
-            },
-            "email": "pmch2@cam.ac.uk",
-            "familyName": "Harrison",
-            "givenName": "Peter",
-            "@type": "Person"
-        }
+    "@context": [
+        "https://w3id.org/codemeta/4.0",
+        "https://w3id.org/software-iodata/2.0.0",
+        "https://raw.githubusercontent.com/jantman/repostatus.org/master/badges/latest/ontology.jsonld",
+        "https://schema.org",
+        "https://w3id.org/software-types/2.0.0"
     ],
+    "@type": "SoftwareSourceCode",
     "codeRepository": "https://github.com/music-computing/amads",
-    "dateCreated": "2024-02-03",
-    "dateModified": "2026-05-04",
-    "datePublished": "2025-03-30",
-    "description": "A toolkit of algorithms and resources from published literature.",
-    "downloadUrl": "https://github.com/music-computing/amads/releases",
+    "description": "A toolkit for symbolic music analysis",
     "identifier": "amads",
-    "license": "https://spdx.org/licenses/MIT",
-    "name": "amads",
-    "programmingLanguage": "Python",
-    "referencePublication": [
+    "license": "http://spdx.org/licenses/MIT",
+    "maintainer": [
         {
-            "author": [
-                {
-                    "affiliation": {
-                        "name": "King's College London",
-                        "@type": "Organization"
-                    },
-                    "email": "mark.gotham@kcl.ac.uk",
-                    "familyName": "Gotham",
-                    "givenName": "Mark",
-                    "@id": "https://orcid.org/0000-0003-0722-3074",
-                    "@type": "Person"
-                }
-            ],
-            "datePublished": "2026-03-22",
-            "identifier": "10.5281/zenodo.19182349",
-            "name": "Keeping Score: Computational Methods for the Analysis of Encoded (\"Symbolic\") Musical Scores",
-            "url": "https://zenodo.org/doi/10.5281/zenodo.14938027",
-            "@type": "ScholarlyArticle"
+            "@type": "Person",
+            "familyName": "Dannenberg",
+            "givenName": "Roger"
+        },
+        {
+            "@type": "Person",
+            "familyName": "Gotham",
+            "givenName": "Mark"
         }
     ],
+    "name": "amads",
+    "operatingSystem": "OS Independent",
+    "runtimePlatform": "Python 3",
     "softwareRequirements": [
-        "numpy",
-        "pandas",
-        "matplotlib",
         {
-            "name": "scipy",
-            "version": ">=1.9"
+            "@type": "SoftwareApplication",
+            "identifier": "matplotlib",
+            "name": "matplotlib",
+            "runtimePlatform": "Python 3"
         },
-        "partitura",
-        "music21",
-        "pretty_midi",
-        "setuptools",
-        "typing_extensions",
-        "tenacity",
-        "tqdm",
-        "wheel"
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "music21",
+            "name": "music21",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "numpy",
+            "name": "numpy",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "pandas",
+            "name": "pandas",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "partitura",
+            "name": "partitura",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "pretty-midi",
+            "name": "pretty-midi",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "scipy",
+            "name": "scipy",
+            "runtimePlatform": "Python 3",
+            "version": ">= 1.9"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "setuptools",
+            "name": "setuptools",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "tenacity",
+            "name": "tenacity",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "tqdm",
+            "name": "tqdm",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "typing-extensions",
+            "name": "typing-extensions",
+            "runtimePlatform": "Python 3"
+        }
     ],
-    "version": "v1.0.3",
-    "codemeta:contIntegration": {
-        "@id": "https://raw.githubusercontent.com/music-computing/amads/main/.github/workflows/documentation.yml"
-    },
-    "continuousIntegration": "https://raw.githubusercontent.com/music-computing/amads/main/.github/workflows/documentation.yml",
-    "issueTracker": "https://github.com/music-computing/amads/issues",
-    "@type": "SoftwareSourceCode"
+    "url": "https://music-computing.github.io/amads",
+    "version": "1.4.0"
 }
