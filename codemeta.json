@@ -1,0 +1,100 @@
+{
+    "@context": [
+        "https://w3id.org/codemeta/4.0",
+        "https://w3id.org/software-iodata/2.0.0",
+        "https://raw.githubusercontent.com/jantman/repostatus.org/master/badges/latest/ontology.jsonld",
+        "https://schema.org",
+        "https://w3id.org/software-types/2.0.0"
+    ],
+    "@type": "SoftwareSourceCode",
+    "codeRepository": "https://github.com/music-computing/amads",
+    "description": "A toolkit for symbolic music analysis",
+    "identifier": "amads",
+    "license": "http://spdx.org/licenses/MIT",
+    "maintainer": [
+        {
+            "@type": "Person",
+            "familyName": "Dannenberg",
+            "givenName": "Roger"
+        },
+        {
+            "@type": "Person",
+            "familyName": "Gotham",
+            "givenName": "Mark"
+        }
+    ],
+    "name": "amads",
+    "operatingSystem": "OS Independent",
+    "runtimePlatform": "Python 3",
+    "softwareRequirements": [
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "matplotlib",
+            "name": "matplotlib",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "music21",
+            "name": "music21",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "numpy",
+            "name": "numpy",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "pandas",
+            "name": "pandas",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "partitura",
+            "name": "partitura",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "pretty-midi",
+            "name": "pretty-midi",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "scipy",
+            "name": "scipy",
+            "runtimePlatform": "Python 3",
+            "version": ">= 1.9"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "setuptools",
+            "name": "setuptools",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "tenacity",
+            "name": "tenacity",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "tqdm",
+            "name": "tqdm",
+            "runtimePlatform": "Python 3"
+        },
+        {
+            "@type": "SoftwareApplication",
+            "identifier": "typing-extensions",
+            "name": "typing-extensions",
+            "runtimePlatform": "Python 3"
+        }
+    ],
+    "url": "https://music-computing.github.io/amads",
+    "version": "1.4.0"
+}
