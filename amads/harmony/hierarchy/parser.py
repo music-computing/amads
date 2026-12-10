@@ -50,12 +50,24 @@ here we need to make a few deliberate (and explicit) simplifications as follows:
     Modulation (rule 15/16) lives in a separate entry point, `parse_with_modulation().
     Here, the caller supplies one key per token (as in most annotation formats including DCML and RNTXT).
 6. **Pivot chord.**
-    We exclude (for now) pivot chords (see teh double derivation of Figure 3).
-    This is the one item not modelled anywhere in this module.
-    While some formats permit the encoding thereof, all have the option to reduce to a single default label
-    and this simplifies the implementation and prospective use cases considerably.
+    Optional, in `parse_with_modulation` only (see Figure 3's double derivation).
+    The caller marks the two occurrences of the pivot chord
+    (one at the end of the old key phase, one at the start of the new one)
+    with the same integer id, as a third tuple element: `("G", Key(7, "major"), 1)`
+    then `("I", Key(2, "major"), 1)` (each token relative to its own key).
+    Both are derived normally in their own branch and the resulting surface leaves share a `pivot_id`.
+    Without ids, every token belongs to exactly one key phase, as before.
 7. **Rule 18 (diatonic fifth-sequences).**
-    This is also not currently modelled here and would be needed for the "Autumn Leaves" example (Figure 4).
+    Opt-in via `fifth_sequences` (default None = off, preserving earlier behaviour):
+    - "fallback": parse as before; only if that fails, retry with chains.
+    - "prefer": try with chains first, falling back to the plain parse.
+    A chain is a maximal run of >= `min_fifth_chain` (default 3) adjacent chords whose
+    degrees descend by diatonic fifths (each is Phi of the next).
+    It becomes a single left-branching constituent whose degree and quality are those of its last chord
+    (the "Autumn Leaves" analysis 1 of Figure 4).
+    Chain members need not be diatonic triads (any quality is accepted), as in jazz.
+    Analysis 2 of Figure 4 (two regions, Gm and Bb) is already reachable via `parse_with_modulation`.
+8. **Rule 1 (piece -> P+).** `parse_piece` parses several phrases (each a token list) under one piece node.
 """
 
 from dataclasses import dataclass
@@ -64,6 +76,7 @@ from typing import Optional
 from amads.core.chord import MAJOR_TRIADS, MINOR_TRIADS, ROMAN_TO_DEGREE, Chord
 from amads.core.pitch import Pitch
 from amads.harmony.hierarchy.core import FUNCTION_REALIZATION, Key, psi
+from amads.harmony.hierarchy.rules import fifth_above_degree
 from amads.harmony.hierarchy.tree import Node
 
 RULE_TERMINAL = {
@@ -214,7 +227,57 @@ def _terminal_degree(chord: Chord, key: Key) -> Optional[int]:
 # Preprocessing: secondary dominants (17/19), repetition (28)
 
 
-def _build_constituents(tokens: list[str], key: Key) -> list[Constituent]:
+def _group_fifth_chains(
+    cons: list[Constituent], key: Key, min_len: int
+) -> list[Constituent]:
+    """Rule 18: merge each maximal run of >= `min_len` constituents in which
+    degree[k] == Phi(degree[k+1]) into one left-branching chain constituent,
+    X -> Phi(X) X applied head-recursively, so that ((a b) c) d for a = Phi(b), b = Phi(c), c = Phi(d).
+    """
+    out: list[Constituent] = []
+    i, n = 0, len(cons)
+    while i < n:
+        j = i + 1
+        while j < n and cons[j - 1].degree == fifth_above_degree(
+            cons[j].degree
+        ):
+            j += 1
+        if j - i >= max(min_len, 2):
+            node = cons[i].node
+            for c in cons[i + 1 : j]:
+                node = Node(
+                    c.node.label,
+                    "scaledegree",
+                    key,
+                    rule="18",
+                    children=[node, c.node],
+                )
+            out.append(
+                Constituent(
+                    degree=cons[j - 1].degree,
+                    quality=cons[j - 1].quality,
+                    node=node,
+                )
+            )
+        else:
+            out.extend(cons[i:j])
+        i = j
+    return out
+
+
+def _build_constituents(
+    tokens: list[str],
+    key: Key,
+    fifth_chains: bool = False,
+    min_fifth_chain: int = 3,
+) -> list[Constituent]:
+    out = _build_constituents_plain(tokens, key)
+    if fifth_chains:
+        out = _group_fifth_chains(out, key, min_fifth_chain)
+    return out
+
+
+def _build_constituents_plain(tokens: list[str], key: Key) -> list[Constituent]:
     terms = [parse_token(t, key) for t in tokens]
     n = len(terms)
     out: list[Constituent] = []
@@ -390,6 +453,8 @@ class _Frame:
 
 def _frame_to_slots(
     frame: "_Frame",
+    fifth_chains: bool = False,
+    min_fifth_chain: int = 3,
 ) -> tuple[list[list[tuple[str, Node]]], list[Optional[tuple[int, Node]]]]:
     """
     Turn a frame's mixed item list
@@ -406,7 +471,9 @@ def _frame_to_slots(
     def flush():
         if not token_run:
             return
-        for c in _build_constituents(list(token_run), frame.key):
+        for c in _build_constituents(
+            list(token_run), frame.key, fifth_chains, min_fifth_chain
+        ):
             opts = _function_nodes(c, frame.key)
             if not opts:
                 raise ParseError(
@@ -429,22 +496,47 @@ def _frame_to_slots(
     return func_options, plain_positions
 
 
-def _finalize_frame(frame: "_Frame") -> Node:
+def _with_fifth_policy(build, mode: Optional[str]):
+    """Run `build(fifth_chains: bool)` under the `fifth_sequences` policy (see module docstring, item 7)."""
+    if mode is None:
+        return build(False)
+    if mode not in ("fallback", "prefer"):
+        raise ValueError(
+            f"fifth_sequences must be None, 'fallback' or 'prefer', got {mode!r}"
+        )
+    first, second = (False, True) if mode == "fallback" else (True, False)
+    try:
+        return build(first)
+    except ParseError:
+        return build(second)
+
+
+def _finalize_frame(
+    frame: "_Frame",
+    fifth_sequences: Optional[str] = None,
+    min_fifth_chain: int = 3,
+) -> Node:
     """
     Parse one frame's material and return its region-level TR node
     (unwrapped: the caller decides whether it becomes a standalone 'piece' or an embedded rule-15 child).
     """
-    func_options, plain_positions = _frame_to_slots(frame)
-    if not func_options:
-        raise ParseError(f"Empty key-phase in {frame.key}.")
-    top_tr = _cyk_region_chart(
-        func_options, frame.key, plain_positions=plain_positions
-    )
-    if top_tr is None:
-        raise ParseError(
-            f"No valid derivation found for the material in {frame.key}."
+
+    def build(chains: bool) -> Node:
+        func_options, plain_positions = _frame_to_slots(
+            frame, chains, min_fifth_chain
         )
-    return top_tr
+        if not func_options:
+            raise ParseError(f"Empty key-phase in {frame.key}.")
+        top_tr = _cyk_region_chart(
+            func_options, frame.key, plain_positions=plain_positions
+        )
+        if top_tr is None:
+            raise ParseError(
+                f"No valid derivation found for the material in {frame.key}."
+            )
+        return top_tr
+
+    return _with_fifth_policy(build, fifth_sequences)
 
 
 def _make_modulation_slot(
@@ -476,14 +568,23 @@ def _make_modulation_slot(
 
 
 def parse_with_modulation(
-    items: list[tuple[str, Key]], max_depth: int = 4
+    items: list[tuple],
+    max_depth: int = 4,
+    fifth_sequences: Optional[str] = None,
+    min_fifth_chain: int = 3,
 ) -> list[Node]:
     """
     Parse a sequence of (token, local_key) pairs.
     I.e. every token is individually tagged with the key it's relative to,
     as in both DCML and RomanText-style annotation.
 
-    No pivot chords: each token belongs to exactly one key phase, period (see this module's docstring).
+    Pivot chords (Figure 3) are optional: an item may be a 3-tuple `(token, local_key, pivot_id)`.
+    The two occurrences of a pivot chord share a `pivot_id`, are adjacent,
+    and straddle a key change, each token written relative to its own key
+    (e.g. G major / D major: ("I", G), then ("IV", D), both with id 1 -- both items are the same sounding chord).
+    Each is derived in its own branch, and the two surface leaves get the same `Node.pivot_id`.
+    Items without ids belong to exactly one key phase.
+    `fifth_sequences` / `min_fifth_chain` enable rule 18 within each phase (see module docstring, item 7).
 
     Consecutive same-key tokens are grouped into phases automatically;
     no separate "phase" markup is required.
@@ -518,8 +619,23 @@ def parse_with_modulation(
     if not items:
         raise ParseError("Empty input.")
 
+    pivots: dict[int, list[int]] = {}  # pivot_id -> token indices
+    for idx, it in enumerate(items):
+        if len(it) > 2 and it[2] is not None:
+            pivots.setdefault(it[2], []).append(idx)
+    for pid, idxs in pivots.items():
+        if (
+            len(idxs) != 2
+            or idxs[1] != idxs[0] + 1
+            or items[idxs[0]][1] == items[idxs[1]][1]
+        ):
+            raise ParseError(
+                f"Pivot id {pid!r} must mark exactly two adjacent items in different keys, got positions {idxs}."
+            )
+
     phases: list[tuple[Key, list[str]]] = []
-    for token, k in items:
+    for it in items:
+        token, k = it[0], it[1]
         if phases and phases[-1][0] == k:
             phases[-1][1].append(token)
         else:
@@ -535,7 +651,7 @@ def parse_with_modulation(
         result = None
         while len(stack) > target_len:
             child = stack.pop()
-            top_tr = _finalize_frame(child)
+            top_tr = _finalize_frame(child, fifth_sequences, min_fifth_chain)
             if stack:
                 base, node = _make_modulation_slot(
                     top_tr, child.licensing_function, stack[-1].key
@@ -610,40 +726,77 @@ def parse_with_modulation(
                 "piece", "phrase", completed.key, rule="2", children=[completed]
             )
         )
+    if pivots:
+        leaves = [leaf for r in results for leaf in r.leaves()]
+        if len(leaves) != len(items):
+            raise ParseError(
+                f"Cannot attach pivot ids: {len(leaves)} surface leaves for {len(items)} items."
+            )
+        for pid, idxs in pivots.items():
+            for idx in idxs:
+                leaves[idx].pivot_id = pid
     return results
 
 
-def parse(tokens: list[str], key: Key) -> Node:
+def parse(
+    tokens: list[str],
+    key: Key,
+    fifth_sequences: Optional[str] = None,
+    min_fifth_chain: int = 3,
+) -> Node:
     """
     Parse `tokens` (Roman numerals relative to the fixed `key`) and
     return the single best-scoring derivation tree, rooted at 'piece'.
     Raises ParseError if no valid derivation exists under the rule subset
     documented in this module's docstring.
+
+    `fifth_sequences` (None | "fallback" | "prefer") enables rule 18, see module docstring item 7.
     """
-    constituents = _build_constituents(tokens, key)
-    m = len(constituents)
-    if m == 0:
-        raise ParseError("Empty input.")
 
-    func_options = [_function_nodes(c, key) for c in constituents]
-    for idx, opts in enumerate(func_options):
-        if not opts:
-            raise ParseError(
-                f"Position {idx} ('{constituents[idx].node.label}', degree {constituents[idx].degree}, "
-                f"quality {constituents[idx].quality}) cannot be assigned any tonal function in {key}."
-            )
+    def build(chains: bool) -> Node:
+        constituents = _build_constituents(tokens, key, chains, min_fifth_chain)
+        m = len(constituents)
+        if m == 0:
+            raise ParseError("Empty input.")
 
-    top_tr = _cyk_region_chart(
-        func_options,
-        key,
-        plain_positions=[(c.degree, c.node) for c in constituents],
-    )
-    if top_tr is None:
-        raise ParseError(
-            f"No valid derivation found for {tokens} in {key} under the rule subset this parser supports "
-            f"(no modulation/rule 15-16, no rule 18 fifth-sequences)."
+        func_options = [_function_nodes(c, key) for c in constituents]
+        for idx, opts in enumerate(func_options):
+            if not opts:
+                raise ParseError(
+                    f"Position {idx} ('{constituents[idx].node.label}', degree {constituents[idx].degree}, "
+                    f"quality {constituents[idx].quality}) cannot be assigned any tonal function in {key}."
+                )
+
+        top_tr = _cyk_region_chart(
+            func_options,
+            key,
+            plain_positions=[(c.degree, c.node) for c in constituents],
         )
-    return Node("piece", "phrase", key, rule="2", children=[top_tr])
+        if top_tr is None:
+            raise ParseError(
+                f"No valid derivation found for {tokens} in {key} under the rule subset this parser supports "
+                f"(no modulation/rule 15-16; rule 18 fifth sequences only if `fifth_sequences` is set)."
+            )
+        return Node("piece", "phrase", key, rule="2", children=[top_tr])
+
+    return _with_fifth_policy(build, fifth_sequences)
+
+
+def parse_piece(
+    phrases: list[list[str]],
+    key: Key,
+    fifth_sequences: Optional[str] = None,
+    min_fifth_chain: int = 3,
+) -> Node:
+    """Rule 1: piece_key=x -> P+. Each phrase (a token list) is parsed on its own (P -> TR, rule 2)
+    and all are placed under one 'piece' root in the same `key`."""
+    if not phrases:
+        raise ParseError("A piece needs at least one phrase (rule 1).")
+    ps = []
+    for toks in phrases:
+        tree = parse(toks, key, fifth_sequences, min_fifth_chain)
+        ps.append(Node("P", "phrase", key, rule="2", children=tree.children))
+    return Node("piece", "phrase", key, rule="1", children=ps)
 
 
 def _cyk_region_chart(

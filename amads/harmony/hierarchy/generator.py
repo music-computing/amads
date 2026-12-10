@@ -37,9 +37,11 @@ from amads.harmony.hierarchy.core import (
 from amads.harmony.hierarchy.rules import (
     RHS,
     ChildSpec,
+    fifth_above_degree,
     mode_change_expansions,
     modulation_expansions,
     phrase_expansions,
+    piece_expansion,
     region_expansions,
     scaledegree_terminal,
     substitution_expansions,
@@ -52,7 +54,8 @@ class Generator:
             self,
             rng: Optional[random.Random] = None,
             growth_bias: float = 0.35,
-            allow_modulation: bool = True):
+            allow_modulation: bool = True,
+            p_fifth_seq: float = 0.0):
         """
         Parameters
         ----------
@@ -63,10 +66,15 @@ class Generator:
             Default is True.
             Set False to restrict generation to the rule subset parser.py currently supports (no rules 15/16),
             which is useful for round-trip testing generator output through the parser.
+        `p_fifth_seq`: float
+            Default 0 (off). Probability that a terminal function expands via rule 18 into a
+            diatonic fifth-sequence (1-2 preceding chords, each Phi of the next) ending on the usual chord.
+            Round-trip through `parser.parse(..., fifth_sequences="prefer", min_fifth_chain=2)`.
         """
         self.rng = rng or random.Random()
         self.growth_bias = growth_bias
         self.allow_modulation = allow_modulation
+        self.p_fifth_seq = p_fifth_seq
 
     # ------------------------------------------------------------------
 
@@ -85,6 +93,31 @@ class Generator:
         for cs in rhs.children:
             root.children.append(self._expand_region(cs.label, cs.key, max_depth, force_half_cadence=force_half))
         return root
+
+    def generate_phrases(self, key: Key, n_phrases: int = 2, cadence: str = "perfect", max_depth: int = 4) -> Node:
+        """Rule 1: piece -> P+. Each P -> TR (rule 2) is sampled independently in the same key."""
+        rhs = piece_expansion(key, n_phrases)
+        root = Node("piece", "phrase", key, rule=rhs.rule_id)
+        for _ in rhs.children:
+            phrase = self.generate_piece(key, cadence=cadence, max_depth=max_depth)
+            root.children.append(Node("P", "phrase", key, rule="2", children=phrase.children))
+        return root
+
+    def _fifth_chain(self, key: Key, last: Node, degree: int) -> Node:
+        """Rule 18: X -> Phi(X) X, head-recursive (so left-branching): for surface node `last` on scale degree `degree`,
+        prepend 1-2 chords descending-fifth-related to it, giving ((Phi2 Phi1) X)."""
+        degrees = []
+        d = degree
+        for _ in range(self.rng.choice((1, 2))):
+            d = fifth_above_degree(d)
+            degrees.append(d)
+        node = None
+        for d in reversed(degrees):  # outermost Phi first
+            chord = Chord.from_scale_degree(d, key.as_chord_key_str())
+            numeral = chord.roman_numeral(key.as_chord_key_str()) or chord.label
+            leaf = Node(numeral, "surface", key, rule="18", chord=chord)
+            node = leaf if node is None else Node(numeral, "scaledegree", key, rule="18", children=[node, leaf])
+        return Node(last.label, "scaledegree", key, rule="18", children=[node, last])
 
     def _plagal_tonic(self, key: Key) -> Node:
         """Rule 21: t -> I IV I."""
@@ -162,7 +195,12 @@ class Generator:
                     numeral = "vii\u00b07" if chord.quality == "diminished7" else "vii\u00b0"
                 else:
                     numeral = chord.label  # last-resort fallback; shouldn't normally happen
-            node.children.append(Node(numeral, "surface", key, rule=chosen.rule_id, chord=chord))
+            surface = Node(numeral, "surface", key, rule=chosen.rule_id, chord=chord)
+            options = FUNCTION_REALIZATION[function][key.mode]
+            degree = options[cs.degree_choice % len(options)][0]
+            if self.p_fifth_seq and self.rng.random() < self.p_fifth_seq:
+                surface = self._fifth_chain(key, surface, degree)
+            node.children.append(surface)
         else:
             next_budget = depth_budget - 1
             node.children = [self._expand(cs, next_budget) for cs in chosen.children]

@@ -17,6 +17,10 @@ membership-checking a candidate span split amounts to
 "does the split match one of `expansions`".
 The variable-split rules (6 and 7) are where a CYK-style parser would try every split point of a span.
 
+Rule 18 (diatonic fifth sequences, X -> Phi(X) X) lives at the scale-degree level:
+see `fifth_above_degree` and `fifth_sequence_expansion` below.
+Rule 1 (piece -> P+) is handled by `piece_expansion`.
+
 Note: some rules NOT implemented here (documented, not coded).
 The paper's own admission (section 5/6) that pure sequential/schema patterns
 (Monte sequences, Waldstein-style parallelism)
@@ -27,6 +31,7 @@ Rule 28 (surface repetition) is implemented but trivial.
 from dataclasses import dataclass
 
 from amads.harmony.hierarchy.core import (
+    DEGREE_NAME,
     FUNCTION_REALIZATION,
     Key,
     function_to_chord,
@@ -55,6 +60,15 @@ class RHS:
 # ---------------------------------------------------------------------------
 
 # Phrase level: rules (1)-(3)
+
+
+def piece_expansion(key: Key, n_phrases: int = 1) -> RHS:
+    """Rule 1: piece_key=x -> P+ (one or more phrases, all in the same key)."""
+    if n_phrases < 1:
+        raise ValueError("A piece needs at least one phrase (rule 1: P+).")
+    return RHS(
+        "1", tuple(ChildSpec("phrase", "P", key, "2") for _ in range(n_phrases))
+    )
 
 
 def phrase_expansions(key: Key) -> list[RHS]:
@@ -219,3 +233,42 @@ def plagal_terminal(key: Key) -> RHS:
 def repetition_expansion(surface_label: str, key: Key) -> RHS:
     """Rule 28: X -> X+ (surface repetition)."""
     return RHS("28", (ChildSpec("surface", surface_label, key),) * 2)
+
+
+# ---------------------------------------------------------------------------
+
+# Scale degree level: diatonic fifth sequences, rule (18)
+
+
+def fifth_above_degree(degree: int) -> int:
+    """Phi(X) of rule (18): the scale degree a diatonic fifth above `degree`
+    (1-indexed, modulo 7). E.g. Phi(1) = 5, Phi(5) = 2, Phi(7) = 4.
+    Being diatonic, this is a fifth or (from VII in major, IV in minor) a tritone,
+    as the paper notes for Figure 4."""
+    return (degree - 1 + 4) % 7 + 1
+
+
+def fifth_sequence_expansion(degree: int, key: Key) -> RHS:
+    """Rule 18: X -> Phi(X) X, for X a scale degree.
+    The rule is head-recursive: the Phi(X) child may itself be rewritten
+    Phi(X) -> Phi(Phi(X)) Phi(X), and so on, giving a left-branching chain."""
+    phi = fifth_above_degree(degree)
+    return RHS(
+        "18",
+        (
+            ChildSpec(
+                "scaledegree",
+                DEGREE_NAME[phi - 1],
+                key,
+                "18",
+                degree_choice=phi,
+            ),
+            ChildSpec(
+                "scaledegree",
+                DEGREE_NAME[degree - 1],
+                key,
+                "",
+                degree_choice=degree,
+            ),
+        ),
+    )
