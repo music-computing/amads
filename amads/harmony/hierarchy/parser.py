@@ -449,13 +449,20 @@ class _Frame:
     licensing_function: Optional[str] = (
         None  # the X (rule 15) that opened this frame; None for a root
     )
+    mode_change_region: Optional[str] = (
+        None  # 'TR'|'DR'|'SR' if opened by rule 16 at that region level
+    )
 
 
 def _frame_to_slots(
     frame: "_Frame",
     fifth_chains: bool = False,
     min_fifth_chain: int = 3,
-) -> tuple[list[list[tuple[str, Node]]], list[Optional[tuple[int, Node]]]]:
+) -> tuple[
+    list[list[tuple[str, Node]]],
+    list[Optional[tuple[int, Node]]],
+    list[Optional[tuple[str, Node]]],
+]:
     """
     Turn a frame's mixed item list
     (raw tokens interleaved with already-resolved modulation slots)
@@ -466,6 +473,7 @@ def _frame_to_slots(
     """
     func_options: list[list[tuple[str, Node]]] = []
     plain_positions: list[Optional[tuple[int, Node]]] = []
+    presets: list[Optional[tuple[str, Node]]] = []
     token_run: list[str] = []
 
     def flush():
@@ -482,18 +490,26 @@ def _frame_to_slots(
                 )
             func_options.append(opts)
             plain_positions.append((c.degree, c.node))
+            presets.append(None)
         token_run.clear()
 
     for item in frame.items:
         if item[0] == "token":
             token_run.append(item[1])
+        elif item[0] == "region":  # a finished rule-16 region (e.g. DR)
+            flush()
+            _, label, node = item
+            func_options.append([])
+            plain_positions.append(None)
+            presets.append((label, node))
         else:
             flush()
             _, base, node = item
             func_options.append([(base, node)])
             plain_positions.append(None)
+            presets.append(None)
     flush()
-    return func_options, plain_positions
+    return func_options, plain_positions, presets
 
 
 def _with_fifth_policy(build, mode: Optional[str]):
@@ -522,39 +538,60 @@ def _finalize_frame(
     """
 
     def build(chains: bool) -> Node:
-        func_options, plain_positions = _frame_to_slots(
+        func_options, plain_positions, presets = _frame_to_slots(
             frame, chains, min_fifth_chain
         )
         if not func_options:
             raise ParseError(f"Empty key-phase in {frame.key}.")
-        top_tr = _cyk_region_chart(
-            func_options, frame.key, plain_positions=plain_positions
+        top = frame.mode_change_region or "TR"
+        top_region = _cyk_region_chart(
+            func_options,
+            frame.key,
+            plain_positions=plain_positions,
+            presets=presets,
+            top=top,
         )
-        if top_tr is None:
+        if top_region is None:
             raise ParseError(
                 f"No valid derivation found for the material in {frame.key}."
             )
-        return top_tr
+        return top_region
 
     return _with_fifth_policy(build, fifth_sequences)
 
 
 def _make_modulation_slot(
-    child_top_tr: Node, licensing_function: str, parent_key: Key
+    child_top_tr: Node,
+    licensing_function: str,
+    parent_key: Key,
+    via_key: Optional[Key] = None,
 ) -> tuple[str, Node]:
     """
     Rule (15): X_key=y -> TR_key=psi(X,y).
     Wraps a finished child TR as the realisation of `licensing_function` in the parent's key,
     including the substitution nesting (11)-(14) if `licensing_function` isn't a base function
     (e.g., 'sp' nests inside 's').
+
+    If `via_key` is given, the function is first flipped from `parent_key`'s mode
+    to `via_key` (rule 16) and rule 15 is applied there:
+    X_parent -> X_via -> TR_psi(X, via).
     """
+    inner_key = via_key if via_key is not None else parent_key
     inner = Node(
         licensing_function,
         "function",
-        parent_key,
+        inner_key,
         rule="15",
         children=[child_top_tr],
     )
+    if via_key is not None:
+        inner = Node(
+            licensing_function,
+            "function",
+            parent_key,
+            rule="16",
+            children=[inner],
+        )
     base = BASE_OF[licensing_function]
     if base == licensing_function:
         return base, inner
@@ -572,6 +609,7 @@ def parse_with_modulation(
     max_depth: int = 4,
     fifth_sequences: Optional[str] = None,
     min_fifth_chain: int = 3,
+    mode_change: Optional[str] = None,
 ) -> list[Node]:
     """
     Parse a sequence of (token, local_key) pairs.
@@ -606,6 +644,17 @@ def parse_with_modulation(
         In this case, close out everything currently open as a finished tree
         and start a fresh, sibling one.
         This is a kind of "at minimum, separate tree per phase" fallback.
+
+    4. (opt-in, `mode_change` = 'TR' | 'DR' | 'SR'; default None = off)
+        Rule 16, change of mode: a phase whose key is the parallel of an open key
+        (same tonic, other mode, e.g. Cm while C is open)
+        is derived by a unary step at that region level,
+        e.g. DR_C -> DR_Cm, which then spans the phase.
+        This is tried after cases 1 and 2.
+        The frame nested directly inside the open key (if any) is re-parented under the new mode:
+        s_Cm -> s_C (rule 16) -> TR_F (rule 15), since F = psi(s, C major) (cf.Figure 6).
+        TODO: the paper seems to envisage rule 16 for functional terms (X in F) only.
+        Applying it at the region level (DR, as here) follows Figure 6 and extends the rule as written.
 
     `max_depth` hard-caps how many frames may be open at once
     (a new nesting attempt is skipped, falling through to case 3,
@@ -652,7 +701,17 @@ def parse_with_modulation(
         while len(stack) > target_len:
             child = stack.pop()
             top_tr = _finalize_frame(child, fifth_sequences, min_fifth_chain)
-            if stack:
+            if stack and child.mode_change_region:
+                label = child.mode_change_region
+                wrapped = Node(
+                    label,
+                    "region",
+                    stack[-1].key,
+                    rule="16",
+                    children=[top_tr],
+                )
+                stack[-1].items.append(("region", label, wrapped))
+            elif stack:
                 base, node = _make_modulation_slot(
                     top_tr, child.licensing_function, stack[-1].key
                 )
@@ -704,6 +763,41 @@ def parse_with_modulation(
                     break
         if nested:
             continue
+
+        if mode_change is not None and len(stack) < max_depth:  # case 4
+            parallel = Key(
+                k.tonic_pc, "minor" if k.mode == "major" else "major"
+            )
+            idx = next(
+                (
+                    i
+                    for i in range(len(stack) - 1, -1, -1)
+                    if stack[i].key == parallel
+                ),
+                None,
+            )
+            if idx is not None:
+                close_to(stack, min(len(stack), idx + 2))
+                new_items: list = []
+                if (
+                    len(stack) == idx + 2
+                ):  # re-parent the frame nested in `parallel`
+                    child = stack.pop()
+                    child_tr = _finalize_frame(
+                        child, fifth_sequences, min_fifth_chain
+                    )
+                    base, node = _make_modulation_slot(
+                        child_tr, child.licensing_function, k, via_key=parallel
+                    )
+                    new_items.append(("resolved", base, node))
+                new_items.extend(("token", t) for t in toks)
+                close_to(stack, idx + 1)
+                stack.append(
+                    _Frame(
+                        key=k, items=new_items, mode_change_region=mode_change
+                    )
+                )
+                continue
 
         # case 3: unrelated key. Close everything open as one finished tree, start fresh
         completed = close_to(stack, 0)
@@ -803,6 +897,8 @@ def _cyk_region_chart(
     func_options: list[list[tuple[str, Node]]],
     key: Key,
     plain_positions: Optional[list[Optional[tuple[int, Node]]]] = None,
+    presets: Optional[list[Optional[tuple[str, Node]]]] = None,
+    top: str = "TR",
 ) -> Optional[Node]:
     """
     Core chart parser:
@@ -816,6 +912,10 @@ def _cyk_region_chart(
     (None elsewhere, e.g. secondary dominants, repetition chains, or modulation slots).
 
     This is used only for the rule-21 (t -> I IV I) pattern.
+
+    `presets[i]`, if given and not None, is a ready-made (region_label, Node) for position i
+    (a rule-16 region such as DR_C -> DR_Cm, built by `parse_with_modulation`).
+    `top` is the region label the whole span must form (TR, or DR/SR for a rule-16 frame).
     """
     m = len(func_options)
     chart: list[list[dict[str, Node]]] = [
@@ -838,6 +938,11 @@ def _cyk_region_chart(
                 region,
                 Node(region, "region", key, rule=rule, children=[fnode]),
             )
+
+    if presets is not None:
+        for i, preset in enumerate(presets):
+            if preset is not None:
+                set_best(i, i + 1, preset[0], preset[1])
 
     # rule 21: t -> I IV I (plagal), recognized as a 3-position pattern ---
     if plain_positions is not None:
@@ -936,7 +1041,7 @@ def _cyk_region_chart(
                             ),
                         )
 
-    return chart[0][m].get("TR")
+    return chart[0][m].get(top)
 
 
 # TODO (phase 3): rule 15/16 modulation support. Sketch: allow a function

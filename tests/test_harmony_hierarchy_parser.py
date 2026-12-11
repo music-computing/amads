@@ -35,6 +35,7 @@ from amads.harmony.hierarchy.rules import (
     fifth_sequence_expansion,
     piece_expansion,
 )
+from amads.harmony.hierarchy.tree import Node
 
 C_MAJOR = Key.from_str("C")
 
@@ -326,3 +327,144 @@ def test_generate_parse_roundtrip_rules_1_and_18(seed):
         phrases, C_MAJOR, fifth_sequences="prefer", min_fifth_chain=2
     )
     assert parsed.roman_sequence() == generated.roman_sequence()
+
+
+# ---------------------------------------------------------------------------
+# Bracket reader (Node.from_bracket) and layer matching (Node.matches)
+
+
+def test_bracket_roundtrip_and_nltk():
+    tree = parse(["I", "V7/IV", "IV", "V7/V", "V", "V", "I"], C_MAJOR)
+    text = tree.to_bracket()
+    assert Node.from_bracket(text).to_bracket() == text
+    nltk = pytest.importorskip("nltk")
+    assert nltk.Tree.fromstring(text) is not None
+
+
+def test_bracket_pivot_roundtrip():
+    G, D = Key.from_str("G"), Key.from_str("D")
+    items = [("I", G), ("V", G), ("I", G, 1), ("IV", D, 1), ("V", D), ("I", D)]
+    (tree,) = parse_with_modulation(items)
+    text = tree.to_bracket()
+    assert text.count("=1") == 2
+    read = Node.from_bracket(text)
+    assert [x.pivot_id for x in read.leaves()] == [
+        x.pivot_id for x in tree.leaves()
+    ]
+    assert read.to_bracket() == text
+
+
+def test_bracket_ellipsis_and_matches():
+    tree = parse(["I", "IV", "V", "I"], C_MAJOR)
+    full = Node.from_bracket(tree.to_bracket())
+    assert tree.matches(full)
+    top = Node.from_bracket("(piece[C] (TR[C] …))")
+    assert tree.matches(top)
+    assert not tree.matches(Node.from_bracket("(piece[C] (TR[G] …))"))
+    assert not tree.matches(Node.from_bracket("(piece[C] (DR[C] …))"))
+    assert Node.from_bracket("(TR[C] … …)").children[0].kind == "ellipsis"
+    # a three-dot ASCII ellipsis and comments are accepted
+    assert Node.from_bracket("(piece[C] (TR[C] ...)) ; a comment").children
+
+
+def test_bracket_leaves_by_name_or_roman_numeral():
+    tree = parse(["I", "V", "I"], C_MAJOR)
+    by_name = Node.from_bracket("(piece[C] (TR[C] (DR[C] (d[C] G[C])) …))")
+    assert not tree.matches(by_name)  # shape differs: just a sanity check
+    leaf_name = Node.from_bracket("G[C]")
+    leaf_roman = Node.from_bracket("V[C]")
+    g_leaf = tree.leaves()[1]
+    assert g_leaf.matches(leaf_name) and g_leaf.matches(leaf_roman)
+
+
+def test_bracket_minor_key_and_errors():
+    node = Node.from_bracket("(TR[Gm] i[Gm])")
+    assert node.key == G_MINOR and node.children[0].chord.label == "Gm"
+    for bad in ["(TR[C] I[C]", "TR", "(TR[C] I[C]) x", "(t I[C])", ")"]:
+        with pytest.raises(ValueError):
+            Node.from_bracket(bad)
+
+
+# ---------------------------------------------------------------------------
+# Rule 16 (change of mode) and Figure 6 (Waldstein), Analysis 1
+
+WALDSTEIN_ANALYSIS_1 = """
+; Figure 6, Analysis 1. Sounding chords: C D7 G Bb C F Fm G
+; (C=C: one chord, derived twice (pivot =1); the figure's chord line shows it as C=C.)
+(piece[C]
+  (TR[C]
+    (TR[C] (t[C] I[C]=1))                                   ; chord 1, alone
+    (DR[C]
+      (DR[C]
+        (d[C]
+          (TR[G]                                            ; psi(d, Cmaj) = G
+            (DR[G]
+              (SR[G] (s[G] IV[G]=1))                        ; C, 2nd occurrence
+              (d[G] V7[G]))                                 ; D7
+            (t[G] I[G]))))                                  ; G
+      (DR[C]                                                ; rule 16 (at DR)
+        (DR[Cm]
+          (SR[Cm]
+            (SR[Cm]
+              (s[Cm]
+                (s[C]                                       ; rule 16, back to C
+                  (TR[F]                                    ; psi(s, Cmaj) = F
+                    (DR[F]
+                      (SR[F] (s[F] IV[F]))                  ; Bb
+                      (d[F] V[F]))                          ; C
+                    (t[F] I[F])))))                         ; F
+            (SR[Cm] (s[Cm] iv[Cm])))                        ; Fm
+          (d[Cm] V[Cm]))))))                                ; G
+"""
+
+
+def _waldstein_items():
+    c, g, f, cm = (Key.from_str(x) for x in ("C", "G", "F", "c minor"))
+    return [
+        ("I", c, 1), ("IV", g, 1), ("V7", g), ("I", g),
+        ("IV", f), ("V", f), ("I", f), ("iv", cm), ("V", cm),
+    ]  # fmt: skip
+
+
+def test_waldstein_figure_6_analysis_1():
+    """Figure 6, Analysis 1: C=C pivot, G and F regions (rule 15), and a unary DR_C -> DR_Cm
+    (rule 16 at region level) holding everything from Bb, with s_Cm -> s_C -> TR_F.
+    """
+    (tree,) = parse_with_modulation(_waldstein_items(), mode_change="DR")
+    assert tree.matches(Node.from_bracket(WALDSTEIN_ANALYSIS_1))
+    assert tree.chord_sequence()[3].label == "Bb"
+    assert [c.label for c in tree.chord_sequence()] == [
+        "C", "D7", "G", "Bb", "C", "F", "Fm", "G",
+    ]  # fmt: skip
+    assert len(tree.leaves()) == 9  # the pivot C is derived twice
+    assert _rules(tree).count("16") == 2  # DR_C -> DR_Cm; s_Cm -> s_C
+
+
+def test_mode_change_is_opt_in():
+    with pytest.raises(ParseError):
+        parse_with_modulation(_waldstein_items())
+
+
+def test_mode_change_region_levels_and_simple_case():
+    c, cm = Key.from_str("C"), Key.from_str("c minor")
+    items = [("I", c), ("iv", cm), ("V", cm)]
+    (tree,) = parse_with_modulation(items, mode_change="DR")
+    assert tree.matches(
+        Node.from_bracket(
+            "(piece[C] (TR[C] (TR[C] (t[C] I[C])) (DR[C] (DR[Cm] …))))"
+        )
+    )
+    # a region that cannot span the phase gives a ParseError, not a bad tree
+    with pytest.raises(ParseError):
+        parse_with_modulation(items + [("i", cm)], mode_change="DR")
+
+
+def test_region_mode_change_rule_object():
+    from amads.harmony.hierarchy.rules import region_mode_change_expansions
+
+    (rhs,) = region_mode_change_expansions("DR", C_MAJOR)
+    assert rhs.rule_id == "16"
+    assert rhs.children[0].key == Key.from_str("c minor")
+    assert rhs.children[0].label == "DR"
+    with pytest.raises(ValueError):
+        region_mode_change_expansions("t", C_MAJOR)

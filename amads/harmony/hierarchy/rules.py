@@ -184,7 +184,10 @@ def modulation_expansions(function: str, key: Key) -> list[RHS]:
 
 
 def mode_change_expansions(function: str, key: Key) -> list[RHS]:
-    """Rule 16: change of mode without change of function (modal borrowing)."""
+    """Rule 16: change of mode without change of function (modal borrowing).
+
+    As stated in the paper, X ranges over functional terms (F); see
+    `region_mode_change_expansions` for the region-level use in Figure 6."""
     other_mode = "minor" if key.mode == "major" else "major"
     other_key = Key(key.tonic_pc, other_mode)
     if other_mode not in FUNCTION_REALIZATION_MODES(function):
@@ -272,3 +275,19 @@ def fifth_sequence_expansion(degree: int, key: Key) -> RHS:
             ),
         ),
     )
+
+
+def region_mode_change_expansions(region: str, key: Key) -> list[RHS]:
+    """Rule 16 applied to a region (TR, DR or SR): X_key=C maj -> X_key=C min, and vice versa.
+
+    EXTENSION: the paper writes rule 16 for X in F (functional terms), but Figure 6
+    (Beethoven, Waldstein sonata) applies it to a DR (a unary step DR_Cmaj -> DR_Cmin,
+    inside which the subdominant region is derived in the other mode).
+    The same rule, with X also ranging over regions, covers that figure.
+    """
+    if region not in ("TR", "DR", "SR"):
+        raise ValueError(f"Not a region: {region!r}")
+    other_mode = "minor" if key.mode == "major" else "major"
+    return [
+        RHS("16", (ChildSpec("region", region, Key(key.tonic_pc, other_mode)),))
+    ]
